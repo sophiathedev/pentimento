@@ -4,6 +4,7 @@ use std::time::Instant;
 use kiloman::board::{Board, Color, Square, squares};
 use kiloman::perft::{Rule, divide};
 use kiloman::solver;
+use kiloman::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
 
 mod uci_search;
 use uci_search::{Worker, action_text};
@@ -14,6 +15,8 @@ struct Uci {
     rule: Rule,
     debug: bool,
     worker: Option<Worker>,
+    hash_mib: usize,
+    table: Option<TranspositionTable>,
 }
 
 fn main() -> io::Result<()> {
@@ -23,6 +26,8 @@ fn main() -> io::Result<()> {
         rule: Rule::Othello,
         debug: false,
         worker: None,
+        hash_mib: DEFAULT_HASH_MIB,
+        table: None,
     };
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -51,14 +56,28 @@ impl Uci {
         match tokens {
             ["uci"] => writeln!(
                 out,
-                "id name Kiloman {}\nid author Kiloman\noption name Rule type combo default Othello var Othello var Reversi\nuciok",
-                env!("CARGO_PKG_VERSION")
+                "id name Kiloman {}\nid author Kiloman\noption name Rule type combo default Othello var Othello var Reversi\noption name Hash type spin default {DEFAULT_HASH_MIB} min 1 max {MAX_HASH_MIB}\nuciok",
+                env!("CARGO_PKG_VERSION"),
             )?,
             ["isready"] => writeln!(out, "readyok")?,
             ["ucinewgame"] => {
                 self.board = Board::start();
                 self.side = Color::Black;
+                self.table = None;
             }
+            ["setoption", "name", "Hash", "value", value] => match value.parse::<usize>() {
+                Ok(mib) if (1..=MAX_HASH_MIB).contains(&mib) => {
+                    if self.hash_mib != mib {
+                        self.hash_mib = mib;
+                        self.table = None;
+                    }
+                    writeln!(out, "info string option Hash = {mib}")?;
+                }
+                _ => writeln!(
+                    out,
+                    "info error: 'Hash' must be between 1 and {MAX_HASH_MIB} MiB"
+                )?,
+            },
             [
                 "setoption",
                 "name",
@@ -91,7 +110,14 @@ impl Uci {
             ["go", "solve"] => self.solve(out)?,
             ["go", "moves"] => self.list_moves(out)?,
             ["go", args @ ..] => match uci_search::plan(args, self.board, self.side, self.rule) {
-                Ok(job) => match Worker::start(self.board, self.rule, job) {
+                Ok(job) => match Worker::start(
+                    self.board,
+                    self.side,
+                    self.rule,
+                    job,
+                    self.hash_mib,
+                    self.table.take(),
+                ) {
                     Ok(worker) => self.worker = Some(worker),
                     Err(error) => writeln!(out, "info error: could not start search: {error}")?,
                 },
@@ -117,7 +143,7 @@ impl Uci {
 
     fn finish_search(&mut self, publish: bool) {
         if let Some(worker) = self.worker.take() {
-            worker.finish(publish);
+            self.table = worker.finish(publish);
         }
     }
 
@@ -277,6 +303,8 @@ mod tests {
             rule: Rule::Othello,
             debug: false,
             worker: None,
+            hash_mib: DEFAULT_HASH_MIB,
+            table: None,
         };
         let mut out = Vec::new();
         uci.command(&["position", "startpos", "moves", "D3", "c3"], &mut out)?;

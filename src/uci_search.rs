@@ -9,6 +9,7 @@ use kiloman::board::{Action, Board, Color, Square};
 use kiloman::perft::Rule;
 use kiloman::search::{self, Limits};
 use kiloman::solver;
+use kiloman::tt::TranspositionTable;
 
 pub struct Go {
     pub limits: Limits,
@@ -141,7 +142,7 @@ pub fn parse(args: &[&str], board: Board, side: Color) -> Result<Go, String> {
 
 pub struct Worker {
     control: Arc<Control>,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Option<TranspositionTable>>,
     exact: bool,
 }
 
@@ -152,7 +153,15 @@ struct Control {
 }
 
 impl Worker {
-    pub fn start(board: Board, rule: Rule, job: Job) -> io::Result<Self> {
+    pub fn start(
+        board: Board,
+        side: Color,
+        rule: Rule,
+        job: Job,
+        hash_mib: usize,
+        mut table: Option<TranspositionTable>,
+    ) -> io::Result<Self> {
+        let start = Instant::now();
         let control = Arc::new(Control::default());
         let run = Arc::clone(&control);
         let exact = matches!(job, Job::Exact);
@@ -162,15 +171,34 @@ impl Worker {
                 let action = match job {
                     Job::Exact => run.exact(board),
                     Job::Negamax(go) => {
-                        let action = search::search(board, rule, go.limits, &run.stop, |info| {
-                            run.progress(
-                                info.depth.into(),
-                                info.score,
-                                info.nodes,
-                                info.time,
-                                info.action,
-                            );
+                        let table = table.get_or_insert_with(|| {
+                            TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
+                                run.emit(format_args!(
+                                    "info string could not allocate Hash {hash_mib} MiB"
+                                ));
+                                TranspositionTable::default()
+                            })
                         });
+                        let mut limits = go.limits;
+                        limits.time = limits.time.map(|time| time.saturating_sub(start.elapsed()));
+                        let action = search::search_with_table(
+                            board,
+                            side,
+                            rule,
+                            limits,
+                            &run.stop,
+                            table,
+                            |info| {
+                                run.progress(
+                                    info.depth.into(),
+                                    info.score,
+                                    info.nodes,
+                                    start.elapsed(),
+                                    info.hashfull,
+                                    &info.pv,
+                                );
+                            },
+                        );
                         if go.infinite {
                             while !run.stop.load(Ordering::Acquire) {
                                 thread::park();
@@ -182,6 +210,7 @@ impl Worker {
                 if let Some(action) = action {
                     run.emit(format_args!("bestmove {}", action_text(action)));
                 }
+                table
             })?;
         Ok(Self {
             control,
@@ -194,13 +223,13 @@ impl Worker {
         self.exact
     }
 
-    pub fn finish(self, publish: bool) {
+    pub fn finish(self, publish: bool) -> Option<TranspositionTable> {
         if !publish {
             self.control.discard.store(true, Ordering::Release);
         }
         self.control.stop.store(true, Ordering::Release);
         self.thread.thread().unpark();
-        let _ = self.thread.join();
+        self.thread.join().ok().flatten()
     }
 }
 
@@ -212,12 +241,18 @@ impl Control {
         let nodes = solution.nodes;
         let margin = solution.margin;
         let seconds = elapsed.as_secs_f64();
+        let pv = [solution.action];
         self.progress(
             64 - board.count(),
             i32::from(margin) * search::TERMINAL_UNIT,
             nodes,
             elapsed,
-            solution.action,
+            0,
+            if solution.action == Action::GameOver {
+                &[]
+            } else {
+                &pv
+            },
         );
         self.emit(format_args!(
             "info string exact margin {margin:+} nodes {nodes} time {seconds:.6} s"
@@ -225,11 +260,29 @@ impl Control {
         Some(solution.action)
     }
 
-    fn progress(&self, depth: u32, score: i32, nodes: u64, elapsed: Duration, action: Action) {
+    fn progress(
+        &self,
+        depth: u32,
+        score: i32,
+        nodes: u64,
+        elapsed: Duration,
+        hashfull: usize,
+        pv: &[Action],
+    ) {
         let time = elapsed.as_millis();
-        let action = action_text(action);
+        let nps = (u128::from(nodes) * 1_000_000_000)
+            .checked_div(elapsed.as_nanos())
+            .unwrap_or(0);
+        let mut line = String::new();
+        if !pv.is_empty() {
+            line.push_str(" pv");
+            use std::fmt::Write as _;
+            for &action in pv {
+                let _ = write!(line, " {}", action_text(action));
+            }
+        }
         self.emit(format_args!(
-            "info depth {depth} score cp {score} nodes {nodes} time {time} pv {action}"
+            "info depth {depth} score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
         ));
     }
 

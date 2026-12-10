@@ -46,6 +46,14 @@ impl Color {
 pub struct Square(u32);
 
 impl Square {
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    pub(crate) const fn from_index(index: u8) -> Self {
+        Self(index as u32)
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         let &[file, rank] = text.as_bytes() else {
             return None;

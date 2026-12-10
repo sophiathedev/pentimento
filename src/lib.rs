@@ -4,3 +4,4 @@ pub mod board;
 pub mod perft;
 pub mod search;
 pub mod solver;
+pub mod tt;

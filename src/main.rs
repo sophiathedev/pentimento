@@ -1,15 +1,19 @@
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
-use kiloman::board::{Board, Color, Square};
+use kiloman::board::{Board, Color, Square, squares};
 use kiloman::perft::{Rule, divide};
-use kiloman::solver::{self, Action};
+use kiloman::solver;
+
+mod uci_search;
+use uci_search::{Worker, action_text};
 
 struct Uci {
     board: Board,
     side: Color,
     rule: Rule,
     debug: bool,
+    worker: Option<Worker>,
 }
 
 fn main() -> io::Result<()> {
@@ -18,22 +22,32 @@ fn main() -> io::Result<()> {
         side: Color::Black,
         rule: Rule::Othello,
         debug: false,
+        worker: None,
     };
-    let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let line = line?;
         let tokens: Vec<_> = line.split_ascii_whitespace().collect();
+        let mut response = Vec::new();
         match tokens.as_slice() {
             ["quit" | "exit"] => break,
-            _ => uci.command(&tokens, &mut out)?,
+            _ => uci.command(&tokens, &mut response)?,
         }
-        out.flush()?;
+        if !response.is_empty() {
+            let mut out = io::stdout().lock();
+            out.write_all(&response)?;
+            out.flush()?;
+        }
     }
     Ok(())
 }
 
 impl Uci {
     fn command(&mut self, tokens: &[&str], out: &mut impl Write) -> io::Result<()> {
+        if matches!(tokens, ["ucinewgame" | "setoption" | "position" | "go", ..])
+            && tokens != ["go", "moves"]
+        {
+            self.finish_search(false);
+        }
         match tokens {
             ["uci"] => writeln!(
                 out,
@@ -73,18 +87,51 @@ impl Uci {
                     writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?;
                 }
             }
+            ["go", "perft"] => writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?,
             ["go", "solve"] => self.solve(out)?,
-            ["go", ..] => writeln!(
-                out,
-                "info error: expected 'go perft <depth> [nocache]' or 'go solve'"
-            )?,
+            ["go", "moves"] => self.list_moves(out)?,
+            ["go", args @ ..] => match uci_search::plan(args, self.board, self.side, self.rule) {
+                Ok(job) => match Worker::start(self.board, self.rule, job) {
+                    Ok(worker) => self.worker = Some(worker),
+                    Err(error) => writeln!(out, "info error: could not start search: {error}")?,
+                },
+                Err(error) => writeln!(out, "info error: {error}")?,
+            },
             ["debug", "on"] => self.debug = true,
             ["debug", "off"] => self.debug = false,
             ["d" | "display" | "board"] if self.debug => self.display(out)?,
-            ["stop"] | [] => {}
+            ["stop"] => {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_exact())
+                {
+                    self.finish_search(true);
+                }
+            }
+            [] => {}
             [command, ..] => writeln!(out, "info error: unknown command '{command}'")?,
         }
         Ok(())
+    }
+
+    fn finish_search(&mut self, publish: bool) {
+        if let Some(worker) = self.worker.take() {
+            worker.finish(publish);
+        }
+    }
+
+    fn list_moves(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "info string moves")?;
+        let moves = self.board.moves();
+        if moves != 0 {
+            for square in squares(moves) {
+                write!(out, " {square}")?;
+            }
+        } else if self.rule == Rule::Othello && self.board.can_pass() {
+            write!(out, " pass")?;
+        }
+        writeln!(out)
     }
 
     fn solve(&self, out: &mut impl Write) -> io::Result<()> {
@@ -105,11 +152,7 @@ impl Uci {
             "info string exact margin {:+} nodes {} time {elapsed:.6} s",
             solution.margin, solution.nodes
         )?;
-        match solution.action {
-            Action::Play(square) => writeln!(out, "bestmove {square}"),
-            Action::Pass => writeln!(out, "bestmove pass"),
-            Action::GameOver => writeln!(out, "bestmove 0000"),
-        }
+        writeln!(out, "bestmove {}", action_text(solution.action))
     }
 
     fn perft(&self, depth: u32, cached: bool, out: &mut impl Write) -> io::Result<()> {
@@ -172,6 +215,12 @@ impl Uci {
     }
 }
 
+impl Drop for Uci {
+    fn drop(&mut self) {
+        self.finish_search(false);
+    }
+}
+
 fn position(args: &[&str], rule: Rule) -> Result<(Board, Color), String> {
     let (mut board, mut side, rest) = match args {
         ["startpos", rest @ ..] => (Board::start(), Color::Black, rest),
@@ -227,6 +276,7 @@ mod tests {
             side: Color::Black,
             rule: Rule::Othello,
             debug: false,
+            worker: None,
         };
         let mut out = Vec::new();
         uci.command(&["position", "startpos", "moves", "D3", "c3"], &mut out)?;

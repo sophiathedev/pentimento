@@ -1,3 +1,4 @@
+pub use crate::board::Action;
 use crate::board::{Board, Square, squares};
 
 pub const MAX_EMPTIES: u32 = 18;
@@ -5,13 +6,6 @@ const INF: i8 = 65;
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const TABLE_BITS: u32 = 17;
 const MIN_TT_EMPTIES: u32 = 7;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Action {
-    Play(Square),
-    Pass,
-    GameOver,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Solution {

@@ -18,6 +18,13 @@ pub enum Color {
     White,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Play(Square),
+    Pass,
+    GameOver,
+}
+
 impl Color {
     pub fn parse(side: &str) -> Option<Self> {
         match side.as_bytes() {

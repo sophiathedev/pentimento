@@ -145,13 +145,33 @@ impl Search<'_> {
         let mut score = -INF;
         let mut best = previous;
         for square in ordered(moves, Some(previous)) {
-            let value = -self.negamax(board.play(square), depth - 1, -INF, -score)?;
+            let value =
+                self.search_child(board.play(square), depth - 1, score, INF, score == -INF)?;
             if value > score {
                 score = value;
                 best = square;
             }
         }
         Some((score, Action::Play(best)))
+    }
+
+    #[inline]
+    fn search_child(
+        &mut self,
+        child: Board,
+        depth: u8,
+        alpha: i32,
+        beta: i32,
+        first: bool,
+    ) -> Option<i32> {
+        if !first && depth != 0 && alpha + 1 < beta {
+            // Only a move that improves alpha without cutting off needs a full re-search.
+            let probe = -self.negamax(child, depth, -alpha - 1, -alpha)?;
+            if probe <= alpha || probe >= beta {
+                return Some(probe);
+            }
+        }
+        Some(-self.negamax(child, depth, -beta, -alpha)?)
     }
 
     fn negamax(&mut self, board: Board, depth: u8, mut alpha: i32, beta: i32) -> Option<i32> {
@@ -189,7 +209,8 @@ impl Search<'_> {
         let mut score = -INF;
         let mut best = squares(moves).next().unwrap();
         for square in ordered(moves, entry.map(|hit| hit.best)) {
-            let value = -self.negamax(board.play(square), depth - 1, -beta, -alpha)?;
+            let value =
+                self.search_child(board.play(square), depth - 1, alpha, beta, score == -INF)?;
             if value > score {
                 score = value;
                 best = square;

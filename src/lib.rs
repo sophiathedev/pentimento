@@ -2,3 +2,4 @@
 
 pub mod board;
 pub mod perft;
+pub mod solver;

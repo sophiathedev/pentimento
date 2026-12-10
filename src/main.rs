@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use kiloman::board::{Board, Color, Square};
 use kiloman::perft::{Rule, divide};
+use kiloman::solver::{self, Action};
 
 struct Uci {
     board: Board,
@@ -72,7 +73,11 @@ impl Uci {
                     writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?;
                 }
             }
-            ["go", ..] => writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?,
+            ["go", "solve"] => self.solve(out)?,
+            ["go", ..] => writeln!(
+                out,
+                "info error: expected 'go perft <depth> [nocache]' or 'go solve'"
+            )?,
             ["debug", "on"] => self.debug = true,
             ["debug", "off"] => self.debug = false,
             ["d" | "display" | "board"] if self.debug => self.display(out)?,
@@ -80,6 +85,31 @@ impl Uci {
             [command, ..] => writeln!(out, "info error: unknown command '{command}'")?,
         }
         Ok(())
+    }
+
+    fn solve(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.rule != Rule::Othello {
+            return writeln!(out, "info error: 'go solve' requires Rule=Othello");
+        }
+        let start = Instant::now();
+        let Some(solution) = solver::solve(self.board) else {
+            return writeln!(
+                out,
+                "info error: 'go solve' requires at most {} empty squares",
+                solver::MAX_EMPTIES
+            );
+        };
+        let elapsed = start.elapsed().as_secs_f64();
+        writeln!(
+            out,
+            "info string exact margin {:+} nodes {} time {elapsed:.6} s",
+            solution.margin, solution.nodes
+        )?;
+        match solution.action {
+            Action::Play(square) => writeln!(out, "bestmove {square}"),
+            Action::Pass => writeln!(out, "bestmove pass"),
+            Action::GameOver => writeln!(out, "bestmove 0000"),
+        }
     }
 
     fn perft(&self, depth: u32, cached: bool, out: &mut impl Write) -> io::Result<()> {

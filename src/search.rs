@@ -8,6 +8,8 @@ use crate::tt::{Bound, DEFAULT_HASH_MIB, Position, TranspositionTable};
 const INF: i32 = 100_000;
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const MAX_PLY: usize = 129;
+const ASPIRATION_MIN_DEPTH: u8 = 5;
+const ASPIRATION_MARGIN: i32 = 56;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -85,18 +87,14 @@ pub fn search_with_table(
         pv: vec![Vec::new(); MAX_PLY],
     };
     let max_depth = search.limits.depth.min((64 - board.count()) as u8);
+    let mut previous_score = None;
     for depth in 1..=max_depth {
-        let result = match best {
-            Action::Play(previous) => search.root(root, allowed, depth, previous),
-            Action::Pass => search
-                .negamax(root, depth, 0, -INF, INF)
-                .map(|score| (score, Action::Pass)),
-            Action::GameOver => unreachable!(),
-        };
-        let Some((score, action)) = result else {
+        let Some((score, action)) = search.iteration(root, allowed, depth, best, previous_score)
+        else {
             break;
         };
         best = action;
+        previous_score = Some(score);
         report(Iteration {
             depth,
             score,
@@ -142,14 +140,56 @@ impl Search<'_> {
         Some(())
     }
 
+    fn iteration(
+        &mut self,
+        position: Position,
+        moves: u64,
+        depth: u8,
+        mut preferred: Action,
+        previous_score: Option<i32>,
+    ) -> Option<(i32, Action)> {
+        let mut margin = ASPIRATION_MARGIN;
+        let mut window = match previous_score {
+            Some(score) if depth >= ASPIRATION_MIN_DEPTH && score.abs() < TERMINAL_UNIT => {
+                [score - margin, score + margin]
+            }
+            _ => [-INF, INF],
+        };
+
+        loop {
+            let [alpha, beta] = window;
+            let (score, action) = match preferred {
+                Action::Play(previous) => self.root(position, moves, depth, previous, window)?,
+                Action::Pass => (self.negamax(position, depth, 0, alpha, beta)?, Action::Pass),
+                Action::GameOver => unreachable!(),
+            };
+            // A result on either boundary is only a bound. Publish after a completed proof.
+            if score <= alpha {
+                window[0] = (score - margin).max(-INF);
+            } else if score >= beta {
+                window[1] = (score + margin).min(INF);
+                preferred = action;
+            } else {
+                return Some((score, action));
+            }
+            if self.expired() {
+                return None;
+            }
+            margin = (margin * 2).min(2 * INF);
+        }
+    }
+
     fn root(
         &mut self,
         position: Position,
         moves: u64,
         depth: u8,
         previous: Square,
+        window: [i32; 2],
     ) -> Option<(i32, Action)> {
         self.visit()?;
+        self.pv[0].clear();
+        let [mut alpha, beta] = window;
         let mut score = -INF;
         let mut best = previous;
         for square in ordered(moves, Some(previous)) {
@@ -157,13 +197,19 @@ impl Search<'_> {
                 position.play(square, depth > 2),
                 depth - 1,
                 1,
-                score,
-                INF,
+                alpha,
+                beta,
                 score == -INF,
             )?;
             if value > score {
                 score = value;
                 best = square;
+            }
+            if value >= beta {
+                break;
+            }
+            if value > alpha {
+                alpha = value;
                 self.set_pv(0, Action::Play(square));
             }
         }
@@ -387,6 +433,61 @@ mod tests {
         );
         assert!(action.is_some());
         assert_eq!(last, 5);
+    }
+
+    #[test]
+    fn aspiration_retries_both_bounds_and_discards_an_interrupted_retry() {
+        let board = Board::start().play(Square::parse("d3").unwrap());
+        let position = Position::new(board, Color::White, Rule::Othello);
+        let moves = board.moves();
+        let square = squares(moves).next().unwrap();
+        let depth = ASPIRATION_MIN_DEPTH;
+        let expected = reference(board, depth);
+        let stop = AtomicBool::new(false);
+
+        for guess in [
+            expected - 3 * ASPIRATION_MARGIN,
+            expected + 3 * ASPIRATION_MARGIN,
+        ] {
+            let mut table = TranspositionTable::default();
+            let mut search = Search {
+                rule: Rule::Othello,
+                stop: &stop,
+                start: Instant::now(),
+                limits: Limits {
+                    depth,
+                    nodes: None,
+                    time: None,
+                    root_moves: None,
+                },
+                nodes: 0,
+                table: &mut table,
+                pv: vec![Vec::new(); MAX_PLY],
+            };
+            let window = [guess - ASPIRATION_MARGIN, guess + ASPIRATION_MARGIN];
+            let (bound, _) = search.root(position, moves, depth, square, window).unwrap();
+            assert!(if guess < expected {
+                bound >= window[1]
+            } else {
+                bound <= window[0]
+            });
+
+            search.limits.nodes = Some(2 * search.nodes);
+            let preferred = Action::Play(square);
+            assert!(
+                search
+                    .iteration(position, moves, depth, preferred, Some(guess))
+                    .is_none()
+            );
+            assert_eq!(Some(search.nodes), search.limits.nodes);
+
+            search.limits.nodes = None;
+            let (score, action) = search
+                .iteration(position, moves, depth, preferred, Some(guess))
+                .unwrap();
+            assert_eq!(score, expected);
+            assert_eq!(search.pv[0].first(), Some(&action));
+        }
     }
 
     #[test]

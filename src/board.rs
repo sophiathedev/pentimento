@@ -1,0 +1,378 @@
+use std::fmt;
+use std::simd::{Simd, num::SimdUint, simd_swizzle};
+
+type Lanes = Simd<u64, 4>;
+
+const INNER_FILES: u64 = 0x7e7e_7e7e_7e7e_7e7e;
+static RAYS: [[Lanes; 2]; 64] = rays();
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Board {
+    player: u64,
+    opponent: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Color {
+    Black,
+    White,
+}
+
+impl Color {
+    pub fn parse(side: &str) -> Option<Self> {
+        match side.as_bytes() {
+            [b'X' | b'x' | b'B' | b'b'] => Some(Self::Black),
+            [b'O' | b'o' | b'W' | b'w'] => Some(Self::White),
+            _ => None,
+        }
+    }
+
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Black => Self::White,
+            Self::White => Self::Black,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Square(u32);
+
+impl Square {
+    pub fn parse(text: &str) -> Option<Self> {
+        let &[file, rank] = text.as_bytes() else {
+            return None;
+        };
+        let file = file.to_ascii_lowercase();
+        if (b'a'..=b'h').contains(&file) && (b'1'..=b'8').contains(&rank) {
+            Some(Self(u32::from(rank - b'1') * 8 + u32::from(file - b'a')))
+        } else {
+            None
+        }
+    }
+
+    pub const fn bit(self) -> u64 {
+        1 << self.0
+    }
+
+    pub(crate) fn symmetry(self, symmetry: u8) -> Self {
+        Self(transform(self.bit(), symmetry).trailing_zeros())
+    }
+}
+
+impl fmt::Display for Square {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let file = char::from(b'a' + (self.0 % 8) as u8);
+        let rank = char::from(b'1' + (self.0 / 8) as u8);
+        write!(f, "{file}{rank}")
+    }
+}
+
+pub fn squares(mut bits: u64) -> impl Iterator<Item = Square> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let square = Square(bits.trailing_zeros());
+        bits &= bits - 1;
+        Some(square)
+    })
+}
+
+impl Board {
+    pub const fn start() -> Self {
+        Self {
+            player: (1 << 28) | (1 << 35),
+            opponent: (1 << 27) | (1 << 36),
+        }
+    }
+
+    pub fn from_diagram(diagram: &str, side: Color) -> Option<Self> {
+        let mut black = 0;
+        let mut white = 0;
+        let mut len = 0;
+        for cell in diagram.bytes().filter(|cell| !cell.is_ascii_whitespace()) {
+            if len == 64 {
+                return None;
+            }
+            match cell {
+                b'X' | b'x' | b'*' => black |= 1 << len,
+                b'O' | b'o' | b'0' => white |= 1 << len,
+                b'-' | b'.' | b'_' => {}
+                _ => return None,
+            }
+            len += 1;
+        }
+        if len != 64 {
+            return None;
+        }
+        let board = Self {
+            player: black,
+            opponent: white,
+        };
+        Some(match side {
+            Color::Black => board,
+            Color::White => board.passed(),
+        })
+    }
+
+    pub fn diagram(self, side: Color) -> String {
+        let black = match side {
+            Color::Black => self.player,
+            Color::White => self.opponent,
+        };
+        let occupied = self.player | self.opponent;
+        (0..64)
+            .map(|square| {
+                let bit = 1 << square;
+                if black & bit != 0 {
+                    'X'
+                } else if occupied & bit != 0 {
+                    'O'
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    }
+
+    pub const fn bitboards(self) -> (u64, u64) {
+        (self.player, self.opponent)
+    }
+
+    pub const fn count(self) -> u32 {
+        (self.player | self.opponent).count_ones()
+    }
+
+    #[inline]
+    pub fn moves(self) -> u64 {
+        let player = self.player;
+        let opponent = self.opponent;
+        (horizontal_moves(player, opponent)
+            | axis::<8>(player, opponent)
+            | diagonal_moves(player, opponent))
+            & !(player | opponent)
+    }
+
+    #[inline]
+    pub fn has_moves(self) -> bool {
+        let empty = !(self.player | self.opponent);
+        horizontal_moves(self.player, self.opponent) & empty != 0
+            || axis::<8>(self.player, self.opponent) & empty != 0
+            || diagonal_moves(self.player, self.opponent) & empty != 0
+    }
+
+    pub fn can_pass(self) -> bool {
+        !self.has_moves() && self.passed().has_moves()
+    }
+
+    pub const fn passed(self) -> Self {
+        Self {
+            player: self.opponent,
+            opponent: self.player,
+        }
+    }
+
+    #[inline]
+    pub fn flips(self, square: Square) -> u64 {
+        let reverse_player = self.player.reverse_bits();
+        let reverse_opponent = self.opponent.reverse_bits();
+        let player = Lanes::from_array([self.player, reverse_player, self.player, reverse_player]);
+        let opponent = Lanes::from_array([
+            self.opponent,
+            reverse_opponent,
+            self.opponent,
+            reverse_opponent,
+        ]);
+        let [a, b] = RAYS[square.0 as usize];
+        let flips = ray_flips(player, opponent, a) | ray_flips(player, opponent, b);
+        let [forward, backward] =
+            (simd_swizzle!(flips, [0, 1]) | simd_swizzle!(flips, [2, 3])).to_array();
+        forward | backward.reverse_bits()
+    }
+
+    /// Apply a legal move and return the board from the other player's perspective.
+    #[inline]
+    pub fn play(self, square: Square) -> Self {
+        let flipped = self.flips(square);
+        debug_assert!(flipped != 0 && ((self.player | self.opponent) & square.bit()) == 0);
+        Self {
+            player: self.opponent ^ flipped,
+            opponent: self.player ^ (flipped | square.bit()),
+        }
+    }
+
+    pub fn symmetry(self, symmetry: u8) -> Self {
+        Self {
+            player: transform(self.player, symmetry),
+            opponent: transform(self.opponent, symmetry),
+        }
+    }
+
+    pub fn canonical_symmetry(self) -> (Self, u8) {
+        (1..8).fold((self, 0), |best, symmetry| {
+            best.min((self.symmetry(symmetry), symmetry))
+        })
+    }
+
+    pub fn canonical(self) -> Self {
+        self.canonical_symmetry().0
+    }
+}
+
+#[inline(always)]
+fn horizontal_moves(player: u64, opponent: u64) -> u64 {
+    horizontal_right(player, opponent)
+        | horizontal_right(player.reverse_bits(), opponent.reverse_bits()).reverse_bits()
+}
+
+#[inline(always)]
+fn horizontal_right(player: u64, opponent: u64) -> u64 {
+    // There is at most one seed per opponent run. Carry stops at the first gap.
+    let mask = opponent & 0x7f7f_7f7f_7f7f_7f7f;
+    mask.wrapping_add((player << 1) & mask & INNER_FILES)
+}
+
+#[inline(always)]
+fn axis<const SHIFT: u32>(player: u64, mask: u64) -> u64 {
+    let mut left = (player << SHIFT) & mask;
+    let mut right = (player >> SHIFT) & mask;
+    left |= (left << SHIFT) & mask;
+    right |= (right >> SHIFT) & mask;
+    let left_pairs = mask & (mask << SHIFT);
+    let right_pairs = mask & (mask >> SHIFT);
+    left |= (left << (2 * SHIFT)) & left_pairs;
+    right |= (right >> (2 * SHIFT)) & right_pairs;
+    left |= (left << (2 * SHIFT)) & left_pairs;
+    right |= (right >> (2 * SHIFT)) & right_pairs;
+    (left << SHIFT) | (right >> SHIFT)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline(always)]
+fn diagonal_moves(player: u64, opponent: u64) -> u64 {
+    let inner = opponent & INNER_FILES;
+    axis::<7>(player, inner) | axis::<9>(player, inner)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn diagonal_moves(player: u64, opponent: u64) -> u64 {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn diagonal<const SHIFT: i64>(p: uint64x2_t, o: uint64x2_t) -> uint64x2_t {
+        // SAFETY: The caller has NEON available.
+        unsafe {
+            let shift = vld1q_s64([SHIFT, -SHIFT].as_ptr());
+            let double = vld1q_s64([SHIFT * 2, -SHIFT * 2].as_ptr());
+            let mut run = vandq_u64(vshlq_u64(p, shift), o);
+            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, shift), o));
+            let pairs = vandq_u64(o, vshlq_u64(o, shift));
+            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, double), pairs));
+            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, double), pairs));
+            vshlq_u64(run, shift)
+        }
+    }
+
+    // SAFETY: This implementation is compiled only with NEON enabled.
+    unsafe {
+        let p = vdupq_n_u64(player);
+        let o = vdupq_n_u64(opponent & INNER_FILES);
+        let moves = vorrq_u64(diagonal::<7>(p, o), diagonal::<9>(p, o));
+        vgetq_lane_u64::<0>(moves) | vgetq_lane_u64::<1>(moves)
+    }
+}
+
+#[inline(always)]
+fn ray_flips(player: Lanes, opponent: Lanes, ray: Lanes) -> Lanes {
+    let one = Lanes::splat(1);
+    // Carry through opponent discs to find the first blocker on each ray.
+    let outflank = ((opponent | !ray) + one) & player & ray;
+    outflank.saturating_sub(one) & ray
+}
+
+const fn rays() -> [[Lanes; 2]; 64] {
+    let directions = [(1, 0), (0, 1), (1, 1), (-1, 1)];
+    let mut table = [[Lanes::splat(0); 2]; 64];
+    let mut square = 0;
+    while square < 64 {
+        let mut masks = [[0; 4]; 2];
+        let mut lane = 0;
+        while lane < 4 {
+            let (df, dr) = directions[lane];
+            masks[lane / 2][2 * (lane % 2)] = ray(square, df, dr);
+            masks[lane / 2][2 * (lane % 2) + 1] = ray(square, -df, -dr).reverse_bits();
+            lane += 1;
+        }
+        table[square as usize] = [Lanes::from_array(masks[0]), Lanes::from_array(masks[1])];
+        square += 1;
+    }
+    table
+}
+
+const fn ray(square: i32, df: i32, dr: i32) -> u64 {
+    let mut file = square % 8 + df;
+    let mut rank = square / 8 + dr;
+    let mut bits = 0;
+    while file >= 0 && file < 8 && rank >= 0 && rank < 8 {
+        bits |= 1 << (rank * 8 + file);
+        file += df;
+        rank += dr;
+    }
+    bits
+}
+
+fn transform(mut bits: u64, symmetry: u8) -> u64 {
+    if symmetry & 1 != 0 {
+        bits = bits.reverse_bits().swap_bytes();
+    }
+    if symmetry & 2 != 0 {
+        bits = bits.swap_bytes();
+    }
+    if symmetry & 4 != 0 {
+        let swap = 0x0f0f_0f0f_0000_0000 & (bits ^ (bits << 28));
+        bits ^= swap ^ (swap >> 28);
+        let swap = 0x3333_0000_3333_0000 & (bits ^ (bits << 14));
+        bits ^= swap ^ (swap >> 14);
+        let swap = 0x5500_5500_5500_5500 & (bits ^ (bits << 7));
+        bits ^= swap ^ (swap >> 7);
+    }
+    bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_flips_and_symmetries_use_islay_square_order() {
+        let d3 = Square::parse("d3").unwrap();
+        let d4 = Square::parse("d4").unwrap();
+        assert_eq!(Board::start().flips(d3), d4.bit());
+        let board = Board::start().play(d3);
+        assert_eq!(
+            board.bitboards(),
+            (1 << 36, d3.bit() | d4.bit() | (1 << 28) | (1 << 35))
+        );
+        assert_eq!(board.count(), 5);
+        let diagram = board.diagram(Color::White);
+        assert_eq!(Board::from_diagram(&diagram, Color::White), Some(board));
+        for symmetry in 0..8 {
+            let symmetric = board.symmetry(symmetry);
+            assert_eq!(symmetric.moves(), transform(board.moves(), symmetry));
+            assert_eq!(symmetric.canonical(), board.canonical());
+        }
+
+        let b3 = Square::parse("b3").unwrap();
+        for (symmetry, expected) in ["b3", "g3", "b6", "g6", "c2", "c7", "f2", "f7"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                transform(b3.bit(), symmetry as u8),
+                Square::parse(expected).unwrap().bit()
+            );
+        }
+    }
+}

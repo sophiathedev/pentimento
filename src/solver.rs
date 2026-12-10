@@ -4,7 +4,7 @@ pub const MAX_EMPTIES: u32 = 18;
 const INF: i8 = 65;
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const TABLE_BITS: u32 = 17;
-const TABLE_SIZE: usize = 1 << TABLE_BITS;
+const MIN_TT_EMPTIES: u32 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -24,18 +24,19 @@ pub struct Solution {
 /// Returns `None` when more than 18 squares are empty.
 pub fn solve(board: Board) -> Option<Solution> {
     let empties = empty_squares(board);
-    if empties.count_ones() > MAX_EMPTIES {
+    let remaining = empties.count_ones();
+    if remaining > MAX_EMPTIES {
         return None;
     }
     let mut search = Search {
-        table: if empties.count_ones() >= 7 {
-            vec![None; TABLE_SIZE]
+        table: if remaining >= MIN_TT_EMPTIES {
+            vec![None; 1 << (remaining - 1).clamp(10, TABLE_BITS)]
         } else {
             Vec::new()
         },
         nodes: 0,
     };
-    let (margin, action) = search.negamax(board, board.moves(), empties, -INF, INF);
+    let (margin, action) = search.negamax(board, None, empties, -INF, INF);
     Some(Solution {
         action,
         margin,
@@ -75,18 +76,33 @@ impl Search {
     fn negamax(
         &mut self,
         board: Board,
-        moves: u64,
+        moves: Option<u64>,
         empties: u64,
         mut alpha: i8,
         beta: i8,
     ) -> (i8, Action) {
+        let remaining = empties.count_ones();
+        if remaining == 1 {
+            return self.last(board, squares(empties).next().unwrap());
+        }
         self.nodes += 1;
+        if remaining == 2 {
+            if let Some((score, square)) = self.last_pair(board, empties, beta) {
+                return (score, Action::Play(square));
+            }
+            if let Some((score, _)) = self.last_pair(board.passed(), empties, -alpha) {
+                self.nodes += 1;
+                return (-score, Action::Pass);
+            }
+            return (margin(board), Action::GameOver);
+        }
+        let moves = moves.unwrap_or_else(|| board.moves());
         if moves == 0 {
             let passed = board.passed();
             if empties != 0 {
                 let replies = passed.moves();
                 if replies != 0 {
-                    let (margin, _) = self.negamax(passed, replies, empties, -beta, -alpha);
+                    let (margin, _) = self.negamax(passed, Some(replies), empties, -beta, -alpha);
                     return (-margin, Action::Pass);
                 }
             }
@@ -94,13 +110,8 @@ impl Search {
         }
 
         let first = squares(moves).next().unwrap();
-        let remaining = empties.count_ones();
-        if remaining == 1 {
-            let score = margin(board) + 1 + 2 * board.flips(first).count_ones() as i8;
-            return (score, Action::Play(first));
-        }
-
-        let slot = (remaining >= 7).then(|| table_slot(board));
+        let slot =
+            (remaining >= MIN_TT_EMPTIES).then(|| table_slot(board) & (self.table.len() - 1));
         let entry = slot.and_then(|slot| self.table[slot].filter(|hit| hit.board == board));
         if let Some(hit) = entry
             && match hit.bound {
@@ -116,8 +127,18 @@ impl Search {
         let mut best = first;
         let mut score = -INF;
         let mut visit = |square: Square, child: Board, replies| {
-            let (reply, _) = self.negamax(child, replies, empties ^ square.bit(), -beta, -alpha);
-            let value = -reply;
+            let rest = empties ^ square.bit();
+            let value = if remaining >= 6 && score != -INF && alpha + 1 < beta {
+                // A later move only needs a full window if it improves alpha without cutting off.
+                let probe = -self.negamax(child, replies, rest, -alpha - 1, -alpha).0;
+                if probe > alpha && probe < beta {
+                    -self.negamax(child, replies, rest, -beta, -alpha).0
+                } else {
+                    probe
+                }
+            } else {
+                -self.negamax(child, replies, rest, -beta, -alpha).0
+            };
             if value > score {
                 score = value;
                 best = square;
@@ -155,14 +176,15 @@ impl Search {
             }
             children[..count].sort_unstable_by_key(|child| child.order);
             for child in &children[..count] {
-                if visit(child.square, child.board, child.moves) {
+                if visit(child.square, child.board, Some(child.moves)) {
                     break;
                 }
             }
         } else {
-            for square in squares(moves) {
+            let priority = moves & (CORNERS | odd_quadrants(empties));
+            for square in squares(priority).chain(squares(moves ^ priority)) {
                 let child = board.play(square);
-                if visit(square, child, child.moves()) {
+                if visit(square, child, None) {
                     break;
                 }
             }
@@ -185,6 +207,42 @@ impl Search {
         }
         (score, Action::Play(best))
     }
+
+    #[inline]
+    fn last(&mut self, board: Board, square: Square) -> (i8, Action) {
+        self.nodes += 1;
+        let score = margin(board);
+        let flips = board.flips(square).count_ones() as i8;
+        if flips != 0 {
+            return (score + 1 + 2 * flips, Action::Play(square));
+        }
+        let flips = board.passed().flips(square).count_ones() as i8;
+        if flips != 0 {
+            self.nodes += 1;
+            return (score - 1 - 2 * flips, Action::Pass);
+        }
+        (score, Action::GameOver)
+    }
+
+    #[inline]
+    fn last_pair(&mut self, board: Board, empties: u64, beta: i8) -> Option<(i8, Square)> {
+        let mut best = None;
+        for square in squares(empties) {
+            let flips = board.flips(square);
+            if flips == 0 {
+                continue;
+            }
+            let last = squares(empties ^ square.bit()).next().unwrap();
+            let score = -self.last(board.play_flipped(square, flips), last).0;
+            if score >= beta {
+                return Some((score, square));
+            }
+            if best.is_none_or(|(best, _)| score > best) {
+                best = Some((score, square));
+            }
+        }
+        best
+    }
 }
 
 fn empty_squares(board: Board) -> u64 {
@@ -205,19 +263,12 @@ fn table_slot(board: Board) -> usize {
 }
 
 fn odd_quadrants(empties: u64) -> u64 {
-    const QUADRANTS: [u64; 4] = [
-        0x0000_0000_0f0f_0f0f,
-        0x0000_0000_f0f0_f0f0,
-        0x0f0f_0f0f_0000_0000,
-        0xf0f0_f0f0_0000_0000,
-    ];
-    QUADRANTS.into_iter().fold(0, |odd, quadrant| {
-        odd | if (empties & quadrant).count_ones() % 2 != 0 {
-            quadrant
-        } else {
-            0
-        }
-    })
+    // Fold each 4×4 quadrant to its low bit, then spread the parity across the quadrant.
+    let rows = empties ^ (empties >> 16);
+    let rows = rows ^ (rows >> 8);
+    let cols = rows ^ (rows >> 2);
+    let cols = cols ^ (cols >> 1);
+    (cols & 0x0000_0011_0000_0011).wrapping_mul(0x0f0f_0f0f)
 }
 
 #[cfg(test)]
@@ -252,5 +303,18 @@ mod tests {
         assert_eq!((result.action, result.margin), (Action::GameOver, 46));
         let too_early = format!("{}{}", "X".repeat(45), "-".repeat(19));
         assert!(solve(Board::from_diagram(&too_early, Color::Black).unwrap()).is_none());
+    }
+
+    #[test]
+    fn solves_two_empty_squares_with_a_forced_pass() {
+        let diagram = "--XXXXOXXXXXXOOXXOXOOOOXXOXOOOOXXOOOXOOXXOXOOXOXXOOOOOXXXOOXXXXX";
+        let board = Board::from_diagram(diagram, Color::Black).unwrap();
+        let black = solve(board).unwrap();
+        let white = solve(board.passed()).unwrap();
+        assert_eq!((black.action, black.margin), (Action::Pass, -12));
+        assert_eq!(
+            (white.action, white.margin),
+            (Action::Play(Square::parse("a1").unwrap()), 12)
+        );
     }
 }

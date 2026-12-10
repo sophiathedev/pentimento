@@ -194,7 +194,11 @@ impl Board {
     /// Apply a legal move and return the board from the other player's perspective.
     #[inline]
     pub fn play(self, square: Square) -> Self {
-        let flipped = self.flips(square);
+        self.play_flipped(square, self.flips(square))
+    }
+
+    #[inline]
+    pub(crate) fn play_flipped(self, square: Square, flipped: u64) -> Self {
         debug_assert!(flipped != 0 && ((self.player | self.opponent) & square.bit()) == 0);
         Self {
             player: self.opponent ^ flipped,

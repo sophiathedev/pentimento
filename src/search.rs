@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::{Action, Board, Color, Square, squares};
+use crate::eval::{CORNERS, difference, evaluate};
 use crate::perft::Rule;
 use crate::tt::{Bound, DEFAULT_HASH_MIB, Position, TranspositionTable};
 
 const INF: i32 = 100_000;
-const CORNERS: u64 = 0x8100_0000_0000_0081;
 const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
@@ -339,26 +339,9 @@ fn ordered(moves: u64, preferred: Option<Square>) -> impl Iterator<Item = Square
         .chain(squares(moves & !(first | corners)))
 }
 
-fn difference(player: u64, opponent: u64) -> i32 {
-    player.count_ones() as i32 - opponent.count_ones() as i32
-}
-
 fn terminal(board: Board) -> i32 {
     let (player, opponent) = board.bitboards();
     difference(player, opponent) * TERMINAL_UNIT
-}
-
-fn evaluate(board: Board, moves: u64) -> i32 {
-    let (player, opponent) = board.bitboards();
-    let mobility = difference(moves, board.passed().moves());
-    let corners = difference(player & CORNERS, opponent & CORNERS);
-    let discs = difference(player, opponent);
-    let disc_weight = if (player | opponent).count_ones() >= 48 {
-        4
-    } else {
-        0
-    };
-    14 * mobility + 90 * corners + disc_weight * discs
 }
 
 #[cfg(test)]

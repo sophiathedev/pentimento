@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
 use kiloman::board::{Board, Color, Square, squares};
+use kiloman::eval::evaluate;
 use kiloman::perft::{Rule, divide};
 use kiloman::solver;
 use kiloman::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
@@ -125,6 +126,11 @@ impl Uci {
             },
             ["debug", "on"] => self.debug = true,
             ["debug", "off"] => self.debug = false,
+            ["eval"] => writeln!(
+                out,
+                "info string heuristic {:+}",
+                evaluate(self.board, self.board.moves())
+            )?,
             ["d" | "display" | "board"] if self.debug => self.display(out)?,
             ["stop"] => {
                 if self
@@ -315,6 +321,10 @@ mod tests {
         uci.command(&["position", "startpos", "moves", "d3", "h8"], &mut out)?;
         assert_eq!((uci.board, uci.side), previous);
         assert_eq!(out, b"info error: illegal move 'h8'\n");
+        out.clear();
+        uci.command(&["eval"], &mut out)?;
+        let score = evaluate(previous.0, previous.0.moves());
+        assert_eq!(out, format!("info string heuristic {score:+}\n").as_bytes());
         Ok(())
     }
 }

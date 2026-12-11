@@ -1,9 +1,18 @@
 use crate::board::Board;
 
 pub(crate) const CORNERS: u64 = 0x8100_0000_0000_0081;
+const A_FILE: u64 = 0x0101_0101_0101_0101;
+const H_FILE: u64 = A_FILE << 7;
+const FRONTIER_WEIGHT: i32 = 5;
 
 pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
+}
+
+fn neighbors(bits: u64) -> u64 {
+    let horizontal = ((bits & !H_FILE) << 1) | ((bits & !A_FILE) >> 1);
+    let row = bits | horizontal;
+    horizontal | (row << 8) | (row >> 8)
 }
 
 /// Static score from the side to move. `moves` is that side's legal move mask.
@@ -11,11 +20,33 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     let (player, opponent) = board.bitboards();
     let mobility = difference(moves, board.passed().moves());
     let corners = difference(player & CORNERS, opponent & CORNERS);
+    let frontier = neighbors(!(player | opponent));
+    let exposed = difference(player & frontier, opponent & frontier);
     let discs = difference(player, opponent);
     let disc_weight = if (player | opponent).count_ones() >= 48 {
         4
     } else {
         0
     };
-    14 * mobility + 90 * corners + disc_weight * discs
+    14 * mobility + 90 * corners + disc_weight * discs - FRONTIER_WEIGHT * exposed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_adjacency_covers_all_directions_without_wrapping() {
+        for source in 0u32..64 {
+            let mut expected = 0;
+            for target in 0u32..64 {
+                let file_distance = (source % 8).abs_diff(target % 8);
+                let rank_distance = (source / 8).abs_diff(target / 8);
+                if file_distance.max(rank_distance) == 1 {
+                    expected |= 1u64 << target;
+                }
+            }
+            assert_eq!(neighbors(1u64 << source), expected);
+        }
+    }
 }

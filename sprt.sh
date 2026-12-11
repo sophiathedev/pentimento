@@ -13,8 +13,8 @@ Usage: ${0##*/} <baseline-commit> [options]
   --engine-threads N       Threads per engine, when supported
   --evalfile PATH          Candidate EvalFile (alias: --candidate-evalfile)
   --baseline-evalfile PATH Baseline EvalFile
-  --openings PATH          Opening suite (default: generate 100 positions)
-  --opening-seed N         Shuffle the suite with a fixed seed
+  --openings PATH          Opening suite (default: XOT large, 10784 positions)
+  --opening-seed N         Shuffle seed (default for XOT: 20261210; 0 disables)
   --elo0 E --elo1 E --alpha P --beta P --draw-rate P
   --timeout MS --max-plies N --json
   --candidate-options 'Name=Value;Name=Value'
@@ -24,6 +24,7 @@ Environment defaults: DEPTH, NODES, MOVETIME, TC, GAMES (or ROUNDS),
 THREADS (or CONCURRENCY), HASH, ENGINE_THREADS, EVALFILE (or CANDIDATE_EVALFILE),
 BASELINE_EVALFILE, OPENINGS, FASTOTHELLO. CLI options override these defaults.
 TC uses seconds with up to three decimal places, e.g. TC=8+0.08.
+Use --games 21568 to give SPRT enough games for every XOT pair.
 EOF
 }
 
@@ -60,6 +61,7 @@ engine_threads=${ENGINE_THREADS:-}
 candidate_evalfile=${CANDIDATE_EVALFILE:-${EVALFILE:-}}
 baseline_evalfile=${BASELINE_EVALFILE:-}
 openings=${OPENINGS:-}
+opening_seed=
 limit_flag=
 limit_value=
 match_options=(--candidate-protocol uci --baseline-protocol uci --rule othello)
@@ -91,7 +93,11 @@ while [[ $# -gt 0 ]]; do
         --evalfile|--candidate-evalfile) candidate_evalfile=$value ;;
         --baseline-evalfile) baseline_evalfile=$value ;;
         --openings) openings=$value ;;
-        --opening-seed|--elo0|--elo1|--alpha|--beta|--draw-rate|--timeout|--max-plies|--candidate-options|--baseline-options)
+        --opening-seed)
+            [[ -n $value ]] || fail 'Missing opening seed'
+            opening_seed=$value
+            ;;
+        --elo0|--elo1|--alpha|--beta|--draw-rate|--timeout|--max-plies|--candidate-options|--baseline-options)
             match_options+=("$option" "$value")
             ;;
         *) fail "Unknown option: $option" ;;
@@ -131,8 +137,37 @@ fi
 
 mkdir -p "$root/target/sprt"
 run=$(mktemp -d "$root/target/sprt/run.XXXXXX")
+if [[ -z $openings ]]; then
+    xot="$root/target/sprt/xot-large.txt"
+    xot_source=$xot
+    if [[ ! -f $xot ]]; then
+        xot_source="$run/xot-large.txt"
+        curl -fsSL --connect-timeout 10 --max-time 60 \
+            https://berg.earthlingz.de/xot/downloads/openingslarge.txt \
+            -o "$xot_source" || fail 'Could not download XOT. Supply a local suite with --openings.'
+    fi
+    checksum=$(shasum -a 256 < "$xot_source")
+    [[ ${checksum%% *} == ccbeb0ed7b7ae23de20013a3992b9a6ede77610bbb5cacda82ccbaedaab72530 ]] \
+        || fail "Unexpected XOT checksum for $xot_source. Supply a local suite with --openings."
+    if [[ $xot_source != "$xot" ]]; then
+        mv "$xot_source" "$xot"
+    fi
+    openings="$run/openings.txt"
+    # The XOT list uses compact coordinates. FastOthello reads space-separated moves.
+    LC_ALL=C awk '{
+        sub(/\r$/, "")
+        for (i = 1; i <= length($0); i += 2)
+            printf "%s%s", (i == 1 ? "" : " "), substr($0, i, 2)
+        print ""
+    }' "$xot" > "$openings"
+    opening_seed=${opening_seed:-20261210}
+fi
+if [[ -n $opening_seed ]]; then
+    match_options+=(--opening-seed "$opening_seed")
+fi
+
 mkdir "$run/base"
-printf 'Baseline %s\nCandidate %s (working tree)\nResults %s\n' "$baseline" "$root" "$run" >&2
+printf 'Baseline %s\nCandidate %s (working tree)\nOpenings %s\nResults %s\n' "$baseline" "$root" "$openings" "$run" >&2
 
 git -C "$root" archive "$baseline" | tar -x -C "$run/base"
 (cd "$run/base" && cargo build --release --target-dir "$run/base-target")
@@ -160,12 +195,6 @@ fi
 if [[ -n $engine_threads ]]; then
     match_options+=(--engine-threads "$engine_threads")
 fi
-if [[ -z $openings ]]; then
-    openings="$run/openings.fen"
-    "$fastothello" book --depth 8 --count 100 --balance 2 \
-        --seed 20261210 --output "$openings" >&2
-fi
-
 exec "$fastothello" sprt \
     --candidate "$candidate_bin" --baseline "$baseline_bin" \
     "${match_options[@]}" \

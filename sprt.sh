@@ -6,7 +6,7 @@ usage() {
 Usage: ${0##*/} <baseline-commit> [options]
 
   --depth N | --nodes N | --movetime MS | --tc BASE+INC
-                           Search limit (default: Fischer 8000+100 ms)
+                           Search limit (--tc in ms, default: Fischer 8+0.1 s)
   --games N                Maximum even game count (default: 200)
   --threads N              Concurrent match workers (default: 1)
   --hash MIB               Hash per engine (default: 0, use engine defaults)
@@ -23,12 +23,25 @@ Usage: ${0##*/} <baseline-commit> [options]
 Environment defaults: DEPTH, NODES, MOVETIME, TC, GAMES (or ROUNDS),
 THREADS (or CONCURRENCY), HASH, ENGINE_THREADS, EVALFILE (or CANDIDATE_EVALFILE),
 BASELINE_EVALFILE, OPENINGS, FASTOTHELLO. CLI options override these defaults.
+TC uses seconds with up to three decimal places, e.g. TC=8+0.08.
 EOF
 }
 
 fail() {
     printf '%s\n' "$*" >&2
     exit 2
+}
+
+tc_milliseconds() {
+    LC_ALL=C awk 'BEGIN {
+        decimal = "^[0-9]+([.][0-9][0-9]?[0-9]?)?$"
+        if (split(ENVIRON["TC"], seconds, /[+]/) != 2 ||
+            seconds[1] !~ decimal || seconds[2] !~ decimal) exit 1
+        base = sprintf("%.0f", seconds[1] * 1000)
+        increment = sprintf("%.0f", seconds[2] * 1000)
+        if (base + 0 <= 0 || base + 0 > 2147483647 || increment + 0 > 2147483647) exit 1
+        print base "+" increment
+    }'
 }
 
 case "${1:-}" in
@@ -97,7 +110,10 @@ if [[ -z $limit_flag ]]; then
         limit_value=$MOVETIME
     else
         limit_flag=--tc
-        limit_value=${TC:-8000+100}
+        limit_value=8000+100
+        if [[ -n ${TC:-} ]]; then
+            limit_value=$(tc_milliseconds) || fail 'TC requires positive base + non-negative increment in seconds, e.g. TC=8+0.08 (millisecond precision)'
+        fi
     fi
 fi
 

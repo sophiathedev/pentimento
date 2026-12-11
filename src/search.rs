@@ -19,7 +19,10 @@ pub const TERMINAL_UNIT: i32 = 1_000;
 pub struct Limits {
     pub depth: u8,
     pub nodes: Option<u64>,
+    /// Hard limit, checked during the search.
     pub time: Option<Duration>,
+    /// Stop between iterations once this budget is spent and the result is stable.
+    pub soft_time: Option<Duration>,
     pub root_moves: Option<u64>,
 }
 
@@ -97,6 +100,8 @@ pub fn search_with_table(
         else {
             break;
         };
+        let stable = action == best
+            && previous_score.is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
         best = action;
         previous_score = Some(score);
         report(Iteration {
@@ -108,7 +113,13 @@ pub fn search_with_table(
             hashfull: search.table.hashfull(),
             pv: search.pv[0].clone(),
         });
-        if search.expired() {
+        if search.expired()
+            || (stable
+                && search
+                    .limits
+                    .soft_time
+                    .is_some_and(|limit| search.start.elapsed() >= limit))
+        {
             break;
         }
     }
@@ -443,6 +454,7 @@ mod tests {
             Limits {
                 depth: 5,
                 time: None,
+                soft_time: None,
                 nodes: None,
                 root_moves: None,
             },
@@ -498,6 +510,7 @@ mod tests {
             Limits {
                 depth,
                 time: None,
+                soft_time: None,
                 nodes: None,
                 root_moves: None,
             },
@@ -540,6 +553,7 @@ mod tests {
                     depth,
                     nodes: None,
                     time: None,
+                    soft_time: None,
                     root_moves: None,
                 },
                 nodes: 0,
@@ -582,6 +596,7 @@ mod tests {
             Limits {
                 depth: 5,
                 time: Some(Duration::ZERO),
+                soft_time: None,
                 nodes: None,
                 root_moves: Some(square.bit()),
             },
@@ -602,6 +617,7 @@ mod tests {
                 Limits {
                     depth: 1,
                     time: None,
+                    soft_time: None,
                     nodes: None,
                     root_moves: None,
                 },
@@ -625,5 +641,30 @@ mod tests {
             );
             assert_eq!(result, Some(expected));
         }
+    }
+
+    #[test]
+    fn expired_soft_budget_returns_a_completed_stable_iteration() {
+        let board = Board::start();
+        let mut completed = Vec::new();
+        let action = search(
+            board,
+            Rule::Othello,
+            Limits {
+                depth: 5,
+                nodes: None,
+                time: None,
+                soft_time: Some(Duration::ZERO),
+                root_moves: None,
+            },
+            &AtomicBool::new(false),
+            |iteration| completed.push((iteration.depth, iteration.action)),
+        );
+        let square = Square::parse("d3").unwrap();
+        assert_eq!(action, Some(Action::Play(square)));
+        assert_eq!(
+            completed,
+            [(1, Action::Play(square)), (2, Action::Play(square))]
+        );
     }
 }

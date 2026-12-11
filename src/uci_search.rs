@@ -118,22 +118,25 @@ pub fn parse(args: &[&str], board: Board, side: Color) -> Result<Go, String> {
         let remaining =
             movestogo.unwrap_or_else(|| u64::from((64 - board.count()).div_ceil(2).max(1)));
         let increment = increment.unwrap_or(0);
-        let reserve = (clock / 10).min(25);
-        (clock / remaining)
+        let available = clock - (clock / 10).min(25);
+        let soft = (clock / remaining)
             .saturating_add(increment - increment / 4)
-            .min(clock - reserve)
+            .min(available);
+        let hard = soft.saturating_mul(2).min((clock / 4).max(soft));
+        (soft, hard)
     });
-    let time = movetime
-        .into_iter()
-        .chain(clock_budget)
-        .min()
-        .map(Duration::from_millis);
+    let (soft_time, time) = match (movetime, clock_budget) {
+        (Some(fixed), clock) => (None, Some(clock.map_or(fixed, |(soft, _)| fixed.min(soft)))),
+        (None, Some((soft, hard))) => (Some(soft), Some(hard)),
+        (None, None) => (None, None),
+    };
     let limited = infinite || nodes.is_some() || time.is_some();
     Ok(Go {
         limits: Limits {
             depth: depth.unwrap_or(if limited { 64 } else { 6 }),
             nodes,
-            time,
+            time: time.map(Duration::from_millis),
+            soft_time: soft_time.map(Duration::from_millis),
             root_moves,
         },
         infinite,
@@ -180,7 +183,10 @@ impl Worker {
                             })
                         });
                         let mut limits = go.limits;
-                        limits.time = limits.time.map(|time| time.saturating_sub(start.elapsed()));
+                        let setup_time = start.elapsed();
+                        limits.time = limits.time.map(|time| time.saturating_sub(setup_time));
+                        limits.soft_time =
+                            limits.soft_time.map(|time| time.saturating_sub(setup_time));
                         let action = search::search_with_table(
                             board,
                             side,
@@ -340,6 +346,7 @@ mod tests {
         assert_eq!(black.depth, 4);
         assert_eq!(black.time, Some(Duration::from_millis(700)));
         assert_eq!(white.time, Some(Duration::from_millis(208)));
+        assert_eq!((black.soft_time, white.soft_time), (None, None));
         assert_eq!(black.root_moves, Some((1 << 19) | (1 << 44)));
         for invalid in [
             &["moves", "a1"][..],
@@ -348,6 +355,16 @@ mod tests {
             &["infinite", "depth", "2"],
         ] {
             assert!(parse(invalid, Board::start(), Color::Black).is_err());
+        }
+    }
+
+    #[test]
+    fn fischer_clock_sets_soft_and_hard_limits() {
+        let start = Board::start();
+        for (clock, soft, hard) in [("8000", 326, 652), ("100", 63, 63), ("0", 0, 0)] {
+            let go = parse(&["btime", clock, "binc", "80"], start, Color::Black).unwrap();
+            assert_eq!(go.limits.soft_time, Some(Duration::from_millis(soft)));
+            assert_eq!(go.limits.time, Some(Duration::from_millis(hard)));
         }
     }
 

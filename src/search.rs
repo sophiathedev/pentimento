@@ -11,6 +11,9 @@ const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
+const LMR_MIN_DEPTH: u8 = 5;
+const LMR_FIRST_MOVE: usize = 3;
+const LMR_REDUCTION: u8 = 2;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -289,15 +292,22 @@ impl Search<'_> {
         let original_alpha = alpha;
         let mut score = -INF;
         let mut best = squares(moves).next().unwrap();
-        for square in ordered(board, moves, entry.map(|hit| hit.best()), depth) {
-            let value = self.search_child(
-                position.play(square, depth > 2),
-                depth - 1,
-                ply + 1,
-                alpha,
-                beta,
-                score == -INF,
-            )?;
+        let reduce = !pv_node
+            && depth >= LMR_MIN_DEPTH
+            && u32::from(depth) < 64 - board.count()
+            && alpha.abs() < TERMINAL_UNIT;
+        for (index, square) in ordered(board, moves, entry.map(|hit| hit.best()), depth).enumerate()
+        {
+            let child = position.play(square, depth > 2);
+            if reduce && index >= LMR_FIRST_MOVE && square.bit() & CORNERS == 0 {
+                // Keep leaf parity and verify every reduced probe that raises alpha.
+                let probe =
+                    -self.negamax(child, depth - 1 - LMR_REDUCTION, ply + 1, -beta, -alpha)?;
+                if probe <= alpha {
+                    continue;
+                }
+            }
+            let value = self.search_child(child, depth - 1, ply + 1, alpha, beta, score == -INF)?;
             if value > score {
                 score = value;
                 best = square;
@@ -470,6 +480,41 @@ mod tests {
         );
         assert!(action.is_some());
         assert_eq!(last, 5);
+    }
+
+    #[test]
+    fn search_to_terminal_matches_the_exact_solver() {
+        let diagram = concat!(
+            "XXXXXXXX", "XXOXXXXX", "XOOOXXOX", "XXOXXOOX", "XXOXXOOX", "XOXOOOO-", "OX--OOO-",
+            "----OOOO",
+        );
+        let board = Board::from_diagram(diagram, Color::Black).unwrap();
+        let depth = (64 - board.count()) as u8;
+        let solution = crate::solver::solve(board).unwrap();
+        let mut completed = None;
+        let action = search(
+            board,
+            Rule::Othello,
+            Limits {
+                depth,
+                time: None,
+                nodes: None,
+                root_moves: None,
+            },
+            &AtomicBool::new(false),
+            |iteration| completed = Some((iteration.depth, iteration.score)),
+        );
+        assert_eq!(
+            completed,
+            Some((depth, i32::from(solution.margin) * TERMINAL_UNIT))
+        );
+        let Some(Action::Play(square)) = action else {
+            panic!("expected an optimal placement");
+        };
+        assert_eq!(
+            -crate::solver::solve(board.play(square)).unwrap().margin,
+            solution.margin
+        );
     }
 
     #[test]

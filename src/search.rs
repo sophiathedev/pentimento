@@ -10,6 +10,7 @@ const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
+const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -192,7 +193,7 @@ impl Search<'_> {
         let [mut alpha, beta] = window;
         let mut score = -INF;
         let mut best = previous;
-        for square in ordered(moves, Some(previous)) {
+        for square in ordered(position.board, moves, Some(previous), depth) {
             let value = self.search_child(
                 position.play(square, depth > 2),
                 depth - 1,
@@ -288,7 +289,7 @@ impl Search<'_> {
         let original_alpha = alpha;
         let mut score = -INF;
         let mut best = squares(moves).next().unwrap();
-        for square in ordered(moves, entry.map(|hit| hit.best())) {
+        for square in ordered(board, moves, entry.map(|hit| hit.best()), depth) {
             let value = self.search_child(
                 position.play(square, depth > 2),
                 depth - 1,
@@ -331,12 +332,41 @@ impl Search<'_> {
     }
 }
 
-fn ordered(moves: u64, preferred: Option<Square>) -> impl Iterator<Item = Square> {
+fn ordered(
+    board: Board,
+    moves: u64,
+    preferred: Option<Square>,
+    depth: u8,
+) -> impl Iterator<Item = Square> {
     let first = preferred.map_or(0, Square::bit) & moves;
     let corners = moves & CORNERS & !first;
+    let rest = moves & !(first | corners);
+    let rank = depth >= MOBILITY_ORDER_MIN_DEPTH && rest.count_ones() > 1;
+    // Defer mobility scoring in case the preferred move or a corner cuts off.
     squares(first)
         .chain(squares(corners))
-        .chain(squares(moves & !(first | corners)))
+        .chain(squares(if rank { 0 } else { rest }))
+        .chain(
+            std::iter::once_with(move || rank.then(|| rank_by_mobility(board, rest)))
+                .flatten()
+                .flatten(),
+        )
+}
+
+fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
+    let mut ranked = [(0, 0); 64];
+    let len = moves.count_ones() as usize;
+    for (entry, square) in ranked.iter_mut().zip(squares(moves)) {
+        *entry = (
+            board.play(square).moves().count_ones() as u8,
+            square.index() as u8,
+        );
+    }
+    ranked[..len].sort_unstable();
+    ranked
+        .into_iter()
+        .take(len)
+        .map(|(_, square)| Square::from_index(square))
 }
 
 fn terminal(board: Board) -> i32 {
@@ -365,6 +395,30 @@ mod tests {
             .map(|square| -reference(board.play(square), depth - 1))
             .max()
             .unwrap()
+    }
+
+    #[test]
+    fn mobility_order_preserves_the_preferred_move_and_all_legal_moves() {
+        let board = Board::start()
+            .play(Square::parse("d3").unwrap())
+            .play(Square::parse("c3").unwrap());
+        let moves = board.moves();
+        let preferred = squares(moves).last().unwrap();
+        let ranked: Vec<_> =
+            ordered(board, moves, Some(preferred), MOBILITY_ORDER_MIN_DEPTH).collect();
+        assert_eq!(ranked[0], preferred);
+        assert_eq!(ranked.len(), moves.count_ones() as usize);
+        assert_eq!(
+            ranked.iter().fold(0, |mask, square| mask | square.bit()),
+            moves
+        );
+
+        let counts: Vec<_> = ranked[1..]
+            .iter()
+            .map(|&square| board.play(square).moves().count_ones())
+            .collect();
+        assert!(counts.is_sorted());
+        assert!(counts.first() < counts.last());
     }
 
     #[test]

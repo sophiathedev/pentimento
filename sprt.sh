@@ -173,8 +173,12 @@ git -C "$root" archive "$baseline" | tar -x -C "$run/base"
 (cd "$run/base" && cargo build --release --target-dir "$run/base-target")
 (cd "$root" && cargo build --release --target-dir "$run/candidate-target")
 
-baseline_bin="$run/base-target/release/kiloman"
-candidate_bin="$run/candidate-target/release/kiloman"
+candidate_bin="$run/candidate-target/release/pentimento"
+if [[ -x "$run/base-target/release/pentimento" ]]; then
+  baseline_bin="$run/base-target/release/pentimento"
+else
+  baseline_bin="$run/base-target/release/kiloman"
+fi
 
 require_evalfile_option() {
     local engine=$1 side=$2 uci

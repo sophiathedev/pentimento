@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kiloman::board::{Action, Board, Color, Square};
-use kiloman::perft::Rule;
-use kiloman::search::{self, Limits};
-use kiloman::solver;
-use kiloman::tt::TranspositionTable;
+use pentimento::board::{Action, Board, Color, Square};
+use pentimento::perft::Rule;
+use pentimento::search::{self, Limits};
+use pentimento::solver;
+use pentimento::tt::TranspositionTable;
 
 pub struct Go {
     pub limits: Limits,

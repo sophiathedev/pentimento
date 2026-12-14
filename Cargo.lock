@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "kiloman"
+name = "pentimento"
 version = "0.1.0"

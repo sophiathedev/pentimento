@@ -1,11 +1,11 @@
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
-use kiloman::board::{Board, Color, Square, squares};
-use kiloman::eval::evaluate;
-use kiloman::perft::{Rule, divide};
-use kiloman::solver;
-use kiloman::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
+use pentimento::board::{Board, Color, Square, squares};
+use pentimento::eval::evaluate;
+use pentimento::perft::{Rule, divide};
+use pentimento::solver;
+use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
 
 mod uci_search;
 use uci_search::{Worker, action_text};
@@ -57,7 +57,7 @@ impl Uci {
         match tokens {
             ["uci"] => writeln!(
                 out,
-                "id name Kiloman {}\nid author Kiloman\noption name Rule type combo default Othello var Othello var Reversi\noption name Hash type spin default {DEFAULT_HASH_MIB} min 1 max {MAX_HASH_MIB}\nuciok",
+                "id name Pentimento {}\nid author Pentimento\noption name Rule type combo default Othello var Othello var Reversi\noption name Hash type spin default {DEFAULT_HASH_MIB} min 1 max {MAX_HASH_MIB}\nuciok",
                 env!("CARGO_PKG_VERSION"),
             )?,
             ["isready"] => writeln!(out, "readyok")?,

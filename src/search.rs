@@ -12,6 +12,9 @@ const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
 const CORNER_REPLY_PENALTY: u32 = 2;
+const SHALLOW_ORDER_MIN_DEPTH: u8 = 7;
+const SHALLOW_ORDER_MIN_MOVES: u32 = 7;
+const SHALLOW_ORDER_CANDIDATES: usize = 3;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
 const LMR_REDUCTION: u8 = 2;
@@ -359,6 +362,15 @@ impl Search<'_> {
             }
         }
 
+        // A TT move or a legal corner already gives the search a cheap first candidate.
+        if preferred.is_none()
+            && depth >= SHALLOW_ORDER_MIN_DEPTH
+            && moves & CORNERS == 0
+            && moves.count_ones() >= SHALLOW_ORDER_MIN_MOVES
+        {
+            preferred = Some(self.shallow_preferred(position, moves, ply)?);
+        }
+
         let original_alpha = alpha;
         let mut score = -INF;
         let mut skipped_reduced_move = false;
@@ -423,6 +435,22 @@ impl Search<'_> {
             self.table.store(position, depth, score, best, bound);
         }
         Some(score)
+    }
+
+    fn shallow_preferred(&mut self, position: Position, moves: u64, ply: usize) -> Option<Square> {
+        let candidates = rank_by_mobility(position.board, moves).take(SHALLOW_ORDER_CANDIDATES);
+        let mut best = None;
+        let mut score = -INF;
+        for square in candidates {
+            let child = position.play(square, false).without_quiescence();
+            // A candidate only needs to prove it beats the current ordering score.
+            let value = -self.negamax(child, 1, ply + 1, -INF, -score)?;
+            if value > score {
+                score = value;
+                best = Some(square);
+            }
+        }
+        best
     }
 
     fn set_pv(&mut self, ply: usize, action: Action) {
@@ -574,6 +602,53 @@ mod tests {
         assert_ne!(risky_replies & CORNERS, 0);
         assert_eq!(safe_replies & CORNERS, 0);
         assert!(rank_by_mobility(board, moves).eq([safe, risky]));
+    }
+
+    #[test]
+    fn shallow_order_selects_the_best_candidate_within_the_node_limit() {
+        let board = Board::from_diagram(
+            "-------------------XXOX----OOOO---OOXX---OO---------------------",
+            Color::Black,
+        )
+        .unwrap();
+        let moves = board.moves();
+        assert_eq!(moves.count_ones(), SHALLOW_ORDER_MIN_MOVES);
+        assert_eq!(moves & CORNERS, 0);
+        let ranked: Vec<_> = rank_by_mobility(board, moves)
+            .take(SHALLOW_ORDER_CANDIDATES)
+            .collect();
+        let selected = ranked
+            .iter()
+            .copied()
+            .rev()
+            .max_by_key(|&square| -reference(board.play(square), 1))
+            .unwrap();
+
+        let mut table = TranspositionTable::default();
+        let stop = AtomicBool::new(false);
+        let mut search = Search {
+            rule: Rule::Othello,
+            stop: &stop,
+            start: Instant::now(),
+            limits: Limits {
+                depth: SHALLOW_ORDER_MIN_DEPTH,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            nodes: 0,
+            seldepth: 0,
+            table: &mut table,
+            pv: vec![Vec::new(); MAX_PLY],
+        };
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        assert_eq!(search.shallow_preferred(position, moves, 0), Some(selected));
+        assert_eq!(search.seldepth, 2);
+        assert!(search.table.get(position).is_none());
+        search.limits.nodes = Some(search.nodes + 1);
+        assert!(search.shallow_preferred(position, moves, 0).is_none());
+        assert_eq!(Some(search.nodes), search.limits.nodes);
     }
 
     #[test]

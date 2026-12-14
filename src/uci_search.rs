@@ -28,6 +28,20 @@ pub fn plan(args: &[&str], board: Board, side: Color, rule: Rule) -> Result<Job,
     parse(args, board, side).map(Job::Negamax)
 }
 
+fn timed_solver_budget(board: Board, rule: Rule, limits: &Limits) -> Option<Duration> {
+    let empties = 64 - board.count();
+    if rule != Rule::Othello
+        || empties != solver::TIMED_MAX_EMPTIES
+        || u32::from(limits.depth) < empties
+        || limits.nodes.is_some()
+        || limits.root_moves.is_some()
+    {
+        return None;
+    }
+    let budget = limits.soft_time? / 2;
+    (budget >= Duration::from_millis(20)).then_some(budget)
+}
+
 const OPTIONS: [&str; 10] = [
     "depth",
     "nodes",
@@ -173,7 +187,10 @@ impl Worker {
             .spawn(move || {
                 let action = match job {
                     Job::Exact => run.exact(board),
-                    Job::Negamax(go) => {
+                    Job::Negamax(go) => 'search: {
+                        if let Some(action) = run.timed_exact(board, rule, &go.limits, start) {
+                            break 'search Some(action);
+                        }
                         let table = table.get_or_insert_with(|| {
                             TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
                                 run.emit(format_args!(
@@ -196,7 +213,7 @@ impl Worker {
                             table,
                             |info| {
                                 run.progress(
-                                    info.depth.into(),
+                                    format_args!("depth {} seldepth {}", info.depth, info.seldepth),
                                     info.score,
                                     info.nodes,
                                     start.elapsed(),
@@ -243,13 +260,28 @@ impl Control {
     fn exact(&self, board: Board) -> Option<Action> {
         let start = Instant::now();
         let solution = solver::solve(board)?;
-        let elapsed = start.elapsed();
+        Some(self.report_exact(board, solution, start.elapsed()))
+    }
+
+    fn timed_exact(
+        &self,
+        board: Board,
+        rule: Rule,
+        limits: &Limits,
+        start: Instant,
+    ) -> Option<Action> {
+        let deadline = start.checked_add(timed_solver_budget(board, rule, limits)?)?;
+        let solution = solver::solve_until(board, deadline, &self.stop)?;
+        Some(self.report_exact(board, solution, start.elapsed()))
+    }
+
+    fn report_exact(&self, board: Board, solution: solver::Solution, elapsed: Duration) -> Action {
         let nodes = solution.nodes;
         let margin = solution.margin;
         let seconds = elapsed.as_secs_f64();
         let pv = [solution.action];
         self.progress(
-            64 - board.count(),
+            format_args!("depth {}", 64 - board.count()),
             i32::from(margin) * search::TERMINAL_UNIT,
             nodes,
             elapsed,
@@ -263,12 +295,12 @@ impl Control {
         self.emit(format_args!(
             "info string exact margin {margin:+} nodes {nodes} time {seconds:.6} s"
         ));
-        Some(solution.action)
+        solution.action
     }
 
     fn progress(
         &self,
-        depth: u32,
+        depth: fmt::Arguments<'_>,
         score: i32,
         nodes: u64,
         elapsed: Duration,
@@ -288,7 +320,7 @@ impl Control {
             }
         }
         self.emit(format_args!(
-            "info depth {depth} score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
+            "info {depth} score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
         ));
     }
 
@@ -391,6 +423,32 @@ mod tests {
             assert_eq!(go.limits.depth, 1);
             assert_eq!(go.limits.time, Some(Duration::ZERO));
             assert_eq!(go.limits.nodes, Some(0));
+        }
+    }
+
+    #[test]
+    fn earlier_solver_respects_search_limits() {
+        let board = Board::from_diagram(
+            "-O-X-O----XXOO-XOXOOOOXXOXXXOXXXOOXXOXXXOOOOXXXX---XOX----X-O---",
+            Color::White,
+        )
+        .unwrap();
+        let clock = ["wtime", "2000", "winc", "80"];
+        let go = parse(&clock, board, Color::White).unwrap();
+        assert_eq!(
+            timed_solver_budget(board, Rule::Othello, &go.limits),
+            Some(Duration::from_millis(130))
+        );
+        assert!(timed_solver_budget(board, Rule::Reversi, &go.limits).is_none());
+        for limits in [
+            &["depth", "18"][..],
+            &["nodes", "500"],
+            &["movetime", "100"],
+            &["searchmoves", "g7"],
+        ] {
+            let args = [clock.as_slice(), limits].concat();
+            let go = parse(&args, board, Color::White).unwrap();
+            assert!(timed_solver_budget(board, Rule::Othello, &go.limits).is_none());
         }
     }
 }

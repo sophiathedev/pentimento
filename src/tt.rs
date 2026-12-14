@@ -7,14 +7,16 @@ use crate::perft::Rule;
 pub const DEFAULT_HASH_MIB: usize = 64;
 pub const MAX_HASH_MIB: usize = 1024;
 
-const KEYS: [u64; 130] = zobrist_keys();
+const KEYS: [u64; 131] = zobrist_keys();
 const FLIPS: [u64; 64] = flip_keys();
 const TURN: u64 = KEYS[128];
 const REVERSI: u64 = KEYS[129];
+const STATIC_LEAVES: u64 = KEYS[130];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Position {
     pub board: Board,
+    pub quiescence: bool,
     key: u64,
     side: Color,
 }
@@ -33,7 +35,24 @@ impl Position {
         for square in squares(opponent) {
             key ^= KEYS[(own ^ 64) + square.index()];
         }
-        Self { board, key, side }
+        Self {
+            board,
+            key,
+            side,
+            quiescence: rule == Rule::Othello,
+        }
+    }
+
+    pub(crate) fn without_quiescence(self) -> Self {
+        if self.quiescence {
+            Self {
+                quiescence: false,
+                key: self.key ^ STATIC_LEAVES,
+                ..self
+            }
+        } else {
+            self
+        }
     }
 
     #[inline]
@@ -50,6 +69,7 @@ impl Position {
             board: self.board.play_flipped(square, flipped),
             key,
             side: self.side.other(),
+            quiescence: self.quiescence,
         }
     }
 
@@ -58,6 +78,7 @@ impl Position {
             board: self.board.passed(),
             key: self.key ^ TURN,
             side: self.side.other(),
+            quiescence: self.quiescence,
         }
     }
 }
@@ -69,8 +90,8 @@ const fn color_offset(side: Color) -> usize {
     }
 }
 
-const fn zobrist_keys() -> [u64; 130] {
-    let mut keys = [0; 130];
+const fn zobrist_keys() -> [u64; 131] {
+    let mut keys = [0; 131];
     let mut seed = 0x25cf_d830_e521_9db9u64;
     let mut index = 0;
     while index < keys.len() {

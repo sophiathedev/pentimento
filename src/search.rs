@@ -35,6 +35,7 @@ pub struct Limits {
 
 pub struct Iteration {
     pub depth: u8,
+    pub seldepth: usize,
     pub score: i32,
     pub nodes: u64,
     pub time: Duration,
@@ -79,6 +80,7 @@ pub fn search_with_table(
     if best == Action::GameOver {
         report(Iteration {
             depth: 0,
+            seldepth: 0,
             score: terminal(board),
             nodes: 0,
             time: Duration::ZERO,
@@ -97,6 +99,7 @@ pub fn search_with_table(
         start: Instant::now(),
         limits,
         nodes: 0,
+        seldepth: 0,
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
@@ -113,6 +116,7 @@ pub fn search_with_table(
         previous_score = Some(score);
         report(Iteration {
             depth,
+            seldepth: search.seldepth,
             score,
             nodes: search.nodes,
             time: search.start.elapsed(),
@@ -139,6 +143,7 @@ struct Search<'a> {
     start: Instant,
     limits: Limits,
     nodes: u64,
+    seldepth: usize,
     table: &'a mut TranspositionTable,
     pv: Vec<Vec<Action>>,
 }
@@ -170,6 +175,7 @@ impl Search<'_> {
         mut preferred: Action,
         previous_score: Option<i32>,
     ) -> Option<(i32, Action)> {
+        self.seldepth = 0;
         let mut margin = ASPIRATION_MARGIN;
         let mut window = match previous_score {
             Some(score) if depth >= ASPIRATION_MIN_DEPTH && score.abs() < TERMINAL_UNIT => {
@@ -267,6 +273,7 @@ impl Search<'_> {
         beta: i32,
     ) -> Option<i32> {
         self.visit()?;
+        self.seldepth = self.seldepth.max(ply);
         let pv_node = alpha + 1 < beta;
         if pv_node {
             self.pv[ply].clear();
@@ -303,7 +310,7 @@ impl Search<'_> {
             }
             return Some(terminal(board));
         }
-        if depth == 0 {
+        if depth == 0 && (!position.quiescence || moves & CORNERS == 0) {
             return Some(evaluate(board, moves));
         }
 
@@ -316,8 +323,10 @@ impl Search<'_> {
                 if probe_beta < TERMINAL_UNIT && evaluate(board, moves) >= beta + margin / 2 {
                     // Match leaf parity. Depth 2–3 is below both LMR and ProbCut.
                     let probe_depth = 2 + depth % 2;
+                    // Keep the static leaf scores used to set the ProbCut margins.
+                    let probe_position = position.without_quiescence();
                     let probe =
-                        self.negamax(position, probe_depth, ply, probe_beta - 1, probe_beta)?;
+                        self.negamax(probe_position, probe_depth, ply, probe_beta - 1, probe_beta)?;
                     if probe >= probe_beta {
                         return Some(beta);
                     }
@@ -329,14 +338,14 @@ impl Search<'_> {
                         // A much weaker first probe rarely pays for a second search.
                         if probe >= verify_beta {
                             let verify = self.negamax(
-                                position,
+                                probe_position,
                                 verify_depth,
                                 ply,
                                 verify_beta - 1,
                                 verify_beta,
                             )?;
                             if verify >= verify_beta
-                                && let Some(hit) = self.table.get(position)
+                                && let Some(hit) = self.table.get(probe_position)
                                 && hit.depth == verify_depth
                                 && matches!(hit.bound, Bound::Exact | Bound::Lower)
                                 && hit.score >= verify_beta
@@ -380,7 +389,11 @@ impl Search<'_> {
                     continue;
                 }
             }
-            let value = self.search_child(child, depth - 1, ply + 1, alpha, beta, score == -INF)?;
+            let value = if depth == 0 {
+                -self.negamax(child.without_quiescence(), 0, ply + 1, -beta, -alpha)?
+            } else {
+                self.search_child(child, depth - 1, ply + 1, alpha, beta, score == -INF)?
+            };
             if value > score {
                 score = value;
                 best = square;
@@ -595,6 +608,7 @@ mod tests {
                 root_moves: None,
             },
             nodes: 0,
+            seldepth: 0,
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -611,6 +625,7 @@ mod tests {
     fn probcut_probes_keep_their_bounds_shallow() {
         let board = Board::start();
         let position = Position::new(board, Color::Black, Rule::Othello);
+        let probe_position = position.without_quiescence();
         let best = squares(board.moves()).next().unwrap();
         let depth = PROBCUT_MIN_DEPTH;
         let beta = -200;
@@ -630,22 +645,24 @@ mod tests {
                 root_moves: None,
             },
             nodes: 0,
+            seldepth: 0,
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
         search
             .table
-            .store(position, 2, probe_beta - 1, best, Bound::Exact);
+            .store(probe_position, 2, probe_beta - 1, best, Bound::Exact);
         assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
         search
             .table
-            .store(position, 2, probe_beta, best, Bound::Lower);
+            .store(probe_position, 2, probe_beta, best, Bound::Lower);
+        assert!(search.table.get(position).is_none());
         search.nodes = 0;
         assert_eq!(
             search.negamax(position, depth, 0, beta - 1, beta),
             Some(beta)
         );
-        assert_eq!(search.table.get(position).unwrap().depth, 2);
+        assert_eq!(search.table.get(probe_position).unwrap().depth, 2);
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth, 0, beta - 2, beta), None);
         search.nodes = 0;
@@ -657,11 +674,11 @@ mod tests {
         let verify_beta = beta + probcut_verification_margin(60, depth);
         search
             .table
-            .store(position, 4, verify_beta, best, Bound::Lower);
+            .store(probe_position, 4, verify_beta, best, Bound::Lower);
         search.limits.nodes = None;
         search.nodes = 0;
         let first = search
-            .negamax(position, 2, 0, threshold - 1, threshold)
+            .negamax(probe_position, 2, 0, threshold - 1, threshold)
             .unwrap();
         assert!((verify_beta..threshold).contains(&first));
 
@@ -673,7 +690,7 @@ mod tests {
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
         assert_eq!(search.nodes, before_verification + 1);
-        assert_eq!(search.table.get(position).unwrap().depth, 4);
+        assert_eq!(search.table.get(probe_position).unwrap().depth, 4);
 
         let board = Board::from_diagram(
             "------------------XO-O-X---XXOXX---OOOXO---OXXO--------O--------",
@@ -684,6 +701,85 @@ mod tests {
         search.limits.nodes = None;
         let beta = -16;
         assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
+    }
+
+    #[test]
+    fn corner_quiescence_can_choose_a_non_corner_and_stops_after_one_placement() {
+        let board = Board::from_diagram(
+            "----------XXO---OOOOO---OOOXO---OOOXOOO-OOXXXO--O-OOXX---OOO-XX-",
+            Color::Black,
+        )
+        .unwrap();
+        let root = Square::parse("b2").unwrap();
+        let reply = Square::parse("e8").unwrap();
+        let leaf = board.play(root);
+        assert_ne!(leaf.moves() & CORNERS, 0);
+        assert_eq!(reply.bit() & CORNERS, 0);
+        assert_ne!(leaf.play(reply).moves() & CORNERS, 0);
+        let expected = reference(leaf, 1);
+        assert_eq!(expected, 8);
+        assert_eq!(expected, -reference(leaf.play(reply), 0));
+
+        for nodes in [None, Some(2)] {
+            let mut report = None;
+            let result = search(
+                board,
+                Rule::Othello,
+                Limits {
+                    depth: 1,
+                    time: None,
+                    soft_time: None,
+                    nodes,
+                    root_moves: Some(root.bit()),
+                },
+                &AtomicBool::new(false),
+                |iteration| report = Some(iteration),
+            );
+            assert_eq!(result, Some(Action::Play(root)));
+            if nodes.is_some() {
+                assert!(report.is_none());
+            } else {
+                let iteration = report.unwrap();
+                assert_eq!(iteration.score, -expected);
+                assert_eq!((iteration.depth, iteration.seldepth), (1, 2));
+                assert_eq!(iteration.pv, [Action::Play(root), Action::Play(reply)]);
+            }
+        }
+    }
+
+    #[test]
+    fn forced_pass_at_the_horizon_keeps_the_corner_extension() {
+        let board = Board::from_diagram(
+            "OOOOOOOOOOXXXXO-OXOOOOOOOOXOOOOOOOOOOOXOXOOXXOOOXOOOOOO-X-OOOO--",
+            Color::Black,
+        )
+        .unwrap();
+        let root = Square::parse("h2").unwrap();
+        let leaf = board.play(root);
+        assert!(leaf.can_pass());
+        assert_ne!(leaf.passed().moves() & CORNERS, 0);
+
+        let result = search(
+            board,
+            Rule::Othello,
+            Limits {
+                depth: 1,
+                time: None,
+                soft_time: None,
+                nodes: None,
+                root_moves: Some(root.bit()),
+            },
+            &AtomicBool::new(false),
+            |iteration| {
+                assert_eq!(iteration.score, reference(leaf.passed(), 1));
+                assert!(iteration.seldepth >= 4);
+                assert!(matches!(
+                    iteration.pv.as_slice(),
+                    [Action::Play(_), Action::Pass, Action::Play(_), Action::Pass]
+                ));
+            },
+        );
+        assert_eq!(result, Some(Action::Play(root)));
     }
 
     #[test]
@@ -808,6 +904,7 @@ mod tests {
                     root_moves: None,
                 },
                 nodes: 0,
+                seldepth: 0,
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -881,11 +978,13 @@ mod tests {
                     };
                     assert_eq!(iteration.score, score);
                     if rule == Rule::Othello {
+                        assert_eq!((iteration.depth, iteration.seldepth), (1, 2));
                         assert_eq!(
                             iteration.pv,
                             [Action::Pass, Action::Play(Square::parse("c1").unwrap())]
                         );
                     } else {
+                        assert_eq!((iteration.depth, iteration.seldepth), (0, 0));
                         assert!(iteration.pv.is_empty());
                     }
                 },

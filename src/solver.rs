@@ -1,7 +1,10 @@
 pub use crate::board::Action;
 use crate::board::{Board, Square, squares};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub const MAX_EMPTIES: u32 = 18;
+pub const TIMED_MAX_EMPTIES: u32 = MAX_EMPTIES + 1;
 const INF: i8 = 65;
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const TABLE_BITS: u32 = 17;
@@ -17,9 +20,30 @@ pub struct Solution {
 /// Solve Othello from the side to move, using the actual final disc difference.
 /// Returns `None` when more than 18 squares are empty.
 pub fn solve(board: Board) -> Option<Solution> {
+    solve_with(board, MAX_EMPTIES, |_| true)
+}
+
+/// Solve at most one placement earlier, returning a result only if the proof finishes in time.
+pub fn solve_until(board: Board, deadline: Instant, stop: &AtomicBool) -> Option<Solution> {
+    let alive = || !stop.load(Ordering::Relaxed) && Instant::now() < deadline;
+    if !alive() {
+        return None;
+    }
+    let mut next_check = 0;
+    let solution = solve_with(board, TIMED_MAX_EMPTIES, |nodes| {
+        if nodes < next_check {
+            return true;
+        }
+        next_check = nodes + 256;
+        alive()
+    })?;
+    alive().then_some(solution)
+}
+
+fn solve_with(board: Board, max_empties: u32, alive: impl FnMut(u64) -> bool) -> Option<Solution> {
     let empties = empty_squares(board);
     let remaining = empties.count_ones();
-    if remaining > MAX_EMPTIES {
+    if remaining > max_empties {
         return None;
     }
     let mut search = Search {
@@ -29,8 +53,9 @@ pub fn solve(board: Board) -> Option<Solution> {
             Vec::new()
         },
         nodes: 0,
+        alive,
     };
-    let (margin, action) = search.negamax(board, None, empties, -INF, INF);
+    let (margin, action) = search.negamax(board, None, empties, -INF, INF)?;
     Some(Solution {
         action,
         margin,
@@ -53,9 +78,10 @@ struct Entry {
     bound: Bound,
 }
 
-struct Search {
+struct Search<F> {
     table: Vec<Option<Entry>>,
     nodes: u64,
+    alive: F,
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +92,7 @@ struct Child {
     order: i16,
 }
 
-impl Search {
+impl<F: FnMut(u64) -> bool> Search<F> {
     fn negamax(
         &mut self,
         board: Board,
@@ -74,21 +100,24 @@ impl Search {
         empties: u64,
         mut alpha: i8,
         beta: i8,
-    ) -> (i8, Action) {
+    ) -> Option<(i8, Action)> {
+        if !(self.alive)(self.nodes) {
+            return None;
+        }
         let remaining = empties.count_ones();
         if remaining == 1 {
-            return self.last(board, squares(empties).next().unwrap());
+            return Some(self.last(board, squares(empties).next().unwrap()));
         }
         self.nodes += 1;
         if remaining == 2 {
             if let Some((score, square)) = self.last_pair(board, empties, beta) {
-                return (score, Action::Play(square));
+                return Some((score, Action::Play(square)));
             }
             if let Some((score, _)) = self.last_pair(board.passed(), empties, -alpha) {
                 self.nodes += 1;
-                return (-score, Action::Pass);
+                return Some((-score, Action::Pass));
             }
-            return (margin(board), Action::GameOver);
+            return Some((margin(board), Action::GameOver));
         }
         let moves = moves.unwrap_or_else(|| board.moves());
         if moves == 0 {
@@ -96,11 +125,12 @@ impl Search {
             if empties != 0 {
                 let replies = passed.moves();
                 if replies != 0 {
-                    let (margin, _) = self.negamax(passed, Some(replies), empties, -beta, -alpha);
-                    return (-margin, Action::Pass);
+                    let (margin, _) =
+                        self.negamax(passed, Some(replies), empties, -beta, -alpha)?;
+                    return Some((-margin, Action::Pass));
                 }
             }
-            return (margin(board), Action::GameOver);
+            return Some((margin(board), Action::GameOver));
         }
 
         let first = squares(moves).next().unwrap();
@@ -114,7 +144,7 @@ impl Search {
                 Bound::Upper => hit.score <= alpha,
             }
         {
-            return (hit.score, Action::Play(hit.best));
+            return Some((hit.score, Action::Play(hit.best)));
         }
 
         let original_alpha = alpha;
@@ -124,21 +154,21 @@ impl Search {
             let rest = empties ^ square.bit();
             let value = if remaining >= 6 && score != -INF && alpha + 1 < beta {
                 // A later move only needs a full window if it improves alpha without cutting off.
-                let probe = -self.negamax(child, replies, rest, -alpha - 1, -alpha).0;
+                let probe = -self.negamax(child, replies, rest, -alpha - 1, -alpha)?.0;
                 if probe > alpha && probe < beta {
-                    -self.negamax(child, replies, rest, -beta, -alpha).0
+                    -self.negamax(child, replies, rest, -beta, -alpha)?.0
                 } else {
                     probe
                 }
             } else {
-                -self.negamax(child, replies, rest, -beta, -alpha).0
+                -self.negamax(child, replies, rest, -beta, -alpha)?.0
             };
             if value > score {
                 score = value;
                 best = square;
             }
             alpha = alpha.max(value);
-            alpha >= beta
+            Some(alpha >= beta)
         };
 
         if remaining >= 6 {
@@ -148,7 +178,7 @@ impl Search {
                 moves,
                 square: first,
                 order: 0,
-            }; MAX_EMPTIES as usize];
+            }; TIMED_MAX_EMPTIES as usize];
             let count = moves.count_ones() as usize;
             for (child, square) in children.iter_mut().zip(squares(moves)) {
                 let board = board.play(square);
@@ -170,7 +200,7 @@ impl Search {
             }
             children[..count].sort_unstable_by_key(|child| child.order);
             for child in &children[..count] {
-                if visit(child.square, child.board, Some(child.moves)) {
+                if visit(child.square, child.board, Some(child.moves))? {
                     break;
                 }
             }
@@ -178,7 +208,7 @@ impl Search {
             let priority = moves & (CORNERS | odd_quadrants(empties));
             for square in squares(priority).chain(squares(moves ^ priority)) {
                 let child = board.play(square);
-                if visit(square, child, None) {
+                if visit(square, child, None)? {
                     break;
                 }
             }
@@ -199,7 +229,7 @@ impl Search {
                 bound,
             });
         }
-        (score, Action::Play(best))
+        Some((score, Action::Play(best)))
     }
 
     #[inline]
@@ -310,5 +340,27 @@ mod tests {
             (white.action, white.margin),
             (Action::Play(Square::parse("a1").unwrap()), 12)
         );
+    }
+
+    #[test]
+    fn timed_solver_returns_only_a_finished_proof() {
+        let diagram = concat!(
+            "XO-XXXXX", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX", "XX--XX--", "-X----X-", "-X-----X",
+            "XX--XXXX",
+        );
+        let board = Board::from_diagram(diagram, Color::White).unwrap();
+        assert_eq!(empty_squares(board).count_ones(), TIMED_MAX_EMPTIES);
+        assert!(solve(board).is_none());
+        let stop = AtomicBool::new(false);
+        assert!(solve_until(board, Instant::now(), &stop).is_none());
+        assert!(solve_with(board, TIMED_MAX_EMPTIES, |nodes| nodes < 1).is_none());
+
+        let future = Instant::now() + std::time::Duration::from_secs(1);
+        let best = solve_until(board, future, &stop).unwrap();
+        assert_eq!(best.action, Action::Pass);
+        let child = board.passed().play(Square::parse("c1").unwrap());
+        assert_eq!(best.margin, solve(child).unwrap().margin);
+        stop.store(true, Ordering::Relaxed);
+        assert!(solve_until(board, future, &stop).is_none());
     }
 }

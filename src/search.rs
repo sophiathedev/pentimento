@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,7 @@ pub fn search_with_table(
         limits,
         nodes: 0,
         seldepth: 0,
+        root_effort: [0; 64],
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
@@ -147,6 +149,7 @@ struct Search<'a> {
     limits: Limits,
     nodes: u64,
     seldepth: usize,
+    root_effort: [u64; 64],
     table: &'a mut TranspositionTable,
     pv: Vec<Vec<Action>>,
 }
@@ -179,6 +182,7 @@ impl Search<'_> {
         previous_score: Option<i32>,
     ) -> Option<(i32, Action)> {
         self.seldepth = 0;
+        let mut effort = [0; 64];
         let mut margin = ASPIRATION_MARGIN;
         let mut window = match previous_score {
             Some(score) if depth >= ASPIRATION_MIN_DEPTH && score.abs() < TERMINAL_UNIT => {
@@ -190,7 +194,9 @@ impl Search<'_> {
         loop {
             let [alpha, beta] = window;
             let (score, action) = match preferred {
-                Action::Play(previous) => self.root(position, moves, depth, previous, window)?,
+                Action::Play(previous) => {
+                    self.root(position, moves, depth, previous, window, &mut effort)?
+                }
                 Action::Pass => (self.negamax(position, depth, 0, alpha, beta)?, Action::Pass),
                 Action::GameOver => unreachable!(),
             };
@@ -201,6 +207,7 @@ impl Search<'_> {
                 window[1] = (score + margin).min(INF);
                 preferred = action;
             } else {
+                self.root_effort = effort;
                 return Some((score, action));
             }
             if self.expired() {
@@ -217,13 +224,15 @@ impl Search<'_> {
         depth: u8,
         previous: Square,
         window: [i32; 2],
+        effort: &mut [u64; 64],
     ) -> Option<(i32, Action)> {
         self.visit()?;
         self.pv[0].clear();
         let [mut alpha, beta] = window;
         let mut score = -INF;
         let mut best = previous;
-        for square in ordered(position.board, moves, Some(previous), depth) {
+        for square in root_order(position.board, moves, previous, depth, &self.root_effort) {
+            let before = self.nodes;
             let value = self.search_child(
                 position.play(square, depth > 2),
                 depth - 1,
@@ -232,6 +241,7 @@ impl Search<'_> {
                 beta,
                 score == -INF,
             )?;
+            effort[square.index()] += self.nodes - before;
             if value > score {
                 score = value;
                 best = square;
@@ -529,6 +539,40 @@ fn ordered(
         )
 }
 
+fn root_order(
+    board: Board,
+    moves: u64,
+    previous: Square,
+    depth: u8,
+    effort: &[u64; 64],
+) -> impl Iterator<Item = Square> + use<> {
+    let first = moves & previous.bit();
+    let corners = moves & CORNERS & !first;
+    let mut remaining = moves & !(first | corners);
+    let mut ranked = [(Reverse(0), 0); 64];
+    let mut count = 0;
+    if depth >= MOBILITY_ORDER_MIN_DEPTH {
+        for square in squares(remaining) {
+            let nodes = effort[square.index()];
+            if nodes != 0 {
+                ranked[count] = (Reverse(nodes), square.index());
+                count += 1;
+                remaining &= !square.bit();
+            }
+        }
+        ranked[..count].sort_unstable();
+    }
+    squares(first)
+        .chain(squares(corners))
+        .chain(
+            ranked
+                .into_iter()
+                .take(count)
+                .map(|(_, index)| Square::from_index(index as u8)),
+        )
+        .chain(ordered(board, remaining, None, depth))
+}
+
 fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
     let mut ranked = [(0, 0); 64];
     let len = moves.count_ones() as usize;
@@ -571,6 +615,30 @@ mod tests {
             .map(|square| -reference(board.play(square), depth - 1))
             .max()
             .unwrap()
+    }
+
+    #[test]
+    fn root_effort_keeps_pv_and_corners_first() {
+        let board = Board::from_diagram(
+            "----------XXO---OOOOO---OOOXO---OOOXOOO-OOXXXO--O-OOXX---OOO-XX-",
+            Color::Black,
+        )
+        .unwrap()
+        .play(Square::parse("b2").unwrap());
+        let moves = board.moves();
+        let previous = Square::parse("e8").unwrap();
+        assert_ne!(moves & CORNERS, 0);
+        assert_ne!(previous.bit() & moves, 0);
+        let depth = 4;
+        let mut effort = [0; 64];
+        let initial: Vec<_> = ordered(board, moves, Some(previous), depth).collect();
+        let late = *initial.last().unwrap();
+        assert_eq!(late.bit() & CORNERS, 0);
+        effort[late.index()] = 1_000;
+        let ranked: Vec<_> = root_order(board, moves, previous, depth, &effort).collect();
+        let prefix = 1 + (moves & CORNERS).count_ones() as usize;
+        assert_eq!(ranked[..prefix], initial[..prefix]);
+        assert_eq!(ranked[prefix], late);
     }
 
     #[test]
@@ -651,6 +719,7 @@ mod tests {
             },
             nodes: 0,
             seldepth: 0,
+            root_effort: [0; 64],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -714,6 +783,7 @@ mod tests {
             },
             nodes: 0,
             seldepth: 0,
+            root_effort: [0; 64],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -751,6 +821,7 @@ mod tests {
             },
             nodes: 0,
             seldepth: 0,
+            root_effort: [0; 64],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1009,11 +1080,14 @@ mod tests {
                 },
                 nodes: 0,
                 seldepth: 0,
+                root_effort: [0; 64],
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
             let window = [guess - ASPIRATION_MARGIN, guess + ASPIRATION_MARGIN];
-            let (bound, _) = search.root(position, moves, depth, square, window).unwrap();
+            let (bound, _) = search
+                .root(position, moves, depth, square, window, &mut [0; 64])
+                .unwrap();
             assert!(if guess < expected {
                 bound >= window[1]
             } else {
@@ -1028,6 +1102,7 @@ mod tests {
                     .is_none()
             );
             assert_eq!(Some(search.nodes), search.limits.nodes);
+            assert_eq!(search.root_effort, [0; 64]);
 
             search.limits.nodes = None;
             let (score, action) = search
@@ -1035,6 +1110,7 @@ mod tests {
                 .unwrap();
             assert_eq!(score, expected);
             assert_eq!(search.pv[0].first(), Some(&action));
+            assert!(search.root_effort.iter().any(|&nodes| nodes != 0));
         }
     }
 

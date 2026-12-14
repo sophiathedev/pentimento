@@ -11,7 +11,7 @@ const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
-const LMR_MIN_DEPTH: u8 = 5;
+const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
 const LMR_REDUCTION: u8 = 2;
 pub const TERMINAL_UNIT: i32 = 1_000;
@@ -307,10 +307,11 @@ impl Search<'_> {
             && depth >= LMR_MIN_DEPTH
             && u32::from(depth) < 64 - board.count()
             && alpha.abs() < TERMINAL_UNIT;
+        let first_reduced = first_reduced_move(depth);
         for (index, square) in ordered(board, moves, entry.map(|hit| hit.best()), depth).enumerate()
         {
             let child = position.play(square, depth > 2);
-            if reduce && index >= LMR_FIRST_MOVE && square.bit() & CORNERS == 0 {
+            if reduce && index >= first_reduced && square.bit() & CORNERS == 0 {
                 // Keep leaf parity and verify every reduced probe that raises alpha.
                 let probe =
                     -self.negamax(child, depth - 1 - LMR_REDUCTION, ply + 1, -beta, -alpha)?;
@@ -350,6 +351,15 @@ impl Search<'_> {
         line.clear();
         line.push(action);
         line.extend_from_slice(&after[0]);
+    }
+}
+
+fn first_reduced_move(depth: u8) -> usize {
+    // Keep more full-depth moves when the reduced probe is only one ply.
+    if depth == LMR_MIN_DEPTH {
+        6
+    } else {
+        LMR_FIRST_MOVE
     }
 }
 
@@ -440,6 +450,13 @@ mod tests {
             .collect();
         assert!(counts.is_sorted());
         assert!(counts.first() < counts.last());
+    }
+
+    #[test]
+    fn shallow_lmr_waits_until_the_seventh_move() {
+        assert_eq!(first_reduced_move(4), 6);
+        assert_eq!(first_reduced_move(5), 3);
+        assert_eq!(first_reduced_move(12), 3);
     }
 
     #[test]

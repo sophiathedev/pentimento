@@ -108,8 +108,12 @@ pub fn search_with_table(
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
-    let max_depth = search.limits.depth.min((64 - board.count()) as u8);
+    let occupied = board.count();
+    let max_depth = search.limits.depth.min((64 - occupied) as u8);
+    // XOT starts with eight placements on top of the four initial discs.
+    let opening_clock = rule == Rule::Othello && (12..=24).contains(&occupied);
     let mut previous_score = None;
+    let mut stable_iterations = 0;
     for depth in 1..=max_depth {
         let Some((score, action)) = search.iteration(root, allowed, depth, best, previous_score)
         else {
@@ -117,6 +121,7 @@ pub fn search_with_table(
         };
         let stable = action == best
             && previous_score.is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
+        stable_iterations = if stable { stable_iterations + 1 } else { 0 };
         best = action;
         previous_score = Some(score);
         report(Iteration {
@@ -131,15 +136,27 @@ pub fn search_with_table(
         });
         if search.expired()
             || (stable
-                && search
-                    .limits
-                    .soft_time
-                    .is_some_and(|limit| search.start.elapsed() >= limit))
+                && search.limits.soft_time.is_some_and(|limit| {
+                    let budget = if opening_clock {
+                        opening_soft_time(limit, stable_iterations)
+                    } else {
+                        limit
+                    };
+                    search.start.elapsed() >= budget
+                }))
         {
             break;
         }
     }
     Some(best)
+}
+
+fn opening_soft_time(budget: Duration, stable_iterations: u8) -> Duration {
+    match stable_iterations {
+        1 => budget.saturating_add(budget / 2),
+        5.. => budget - budget / 8,
+        _ => budget,
+    }
 }
 
 struct Search<'a> {
@@ -1171,6 +1188,16 @@ mod tests {
             );
             assert_eq!(result, Some(expected));
         }
+    }
+
+    #[test]
+    fn opening_soft_budget_prefers_a_sustained_best_move() {
+        let soft = Duration::from_millis(240);
+        assert_eq!(opening_soft_time(soft, 1), Duration::from_millis(360));
+        assert_eq!(opening_soft_time(soft, 2), soft);
+        assert_eq!(opening_soft_time(soft, 4), soft);
+        assert_eq!(opening_soft_time(soft, 5), Duration::from_millis(210));
+        assert_eq!(opening_soft_time(Duration::ZERO, 1), Duration::ZERO);
     }
 
     #[test]

@@ -18,6 +18,8 @@ const LMR_REDUCTION: u8 = 2;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
+const PROBCUT_MIN_DEPTH: u8 = 7;
+const PROBCUT_MIN_EMPTIES: u32 = 24;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -304,6 +306,23 @@ impl Search<'_> {
             return Some(evaluate(board, moves));
         }
 
+        if !pv_node && depth >= PROBCUT_MIN_DEPTH && beta.abs() < TERMINAL_UNIT {
+            let empties = 64 - board.count();
+            if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
+                let margin = probcut_margin(empties, depth);
+                let probe_beta = beta + margin;
+                if probe_beta < TERMINAL_UNIT && evaluate(board, moves) >= beta + margin / 2 {
+                    // Match leaf parity. Depth 2–3 is below both LMR and ProbCut.
+                    let probe_depth = 2 + depth % 2;
+                    let probe =
+                        self.negamax(position, probe_depth, ply, probe_beta - 1, probe_beta)?;
+                    if probe >= probe_beta {
+                        return Some(beta);
+                    }
+                }
+            }
+        }
+
         let original_alpha = alpha;
         let mut score = -INF;
         let mut best = squares(moves).next().unwrap();
@@ -366,6 +385,15 @@ impl Search<'_> {
         line.push(action);
         line.extend_from_slice(&after[0]);
     }
+}
+
+fn probcut_margin(empties: u32, depth: u8) -> i32 {
+    let phase_margin = match empties {
+        44.. => 64,
+        32..=43 => 104,
+        _ => 152,
+    };
+    phase_margin + 8 * i32::from(depth.saturating_sub(10))
 }
 
 fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
@@ -493,6 +521,47 @@ mod tests {
         assert_eq!(first_reduced_move(4, false, 1), Some(6));
         assert_eq!(first_reduced_move(5, false, 1), Some(3));
         assert_eq!(first_reduced_move(12, false, 1), Some(3));
+    }
+
+    #[test]
+    fn probcut_requires_a_shallow_fail_high_and_keeps_its_bound_shallow() {
+        let board = Board::start();
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        let best = squares(board.moves()).next().unwrap();
+        let depth = 8;
+        let beta = -200;
+        let probe_beta = beta + probcut_margin(60, depth);
+        let mut table = TranspositionTable::new(1).unwrap();
+        let mut search = Search {
+            rule: Rule::Othello,
+            stop: &AtomicBool::new(false),
+            start: Instant::now(),
+            limits: Limits {
+                depth,
+                nodes: Some(2),
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            nodes: 0,
+            table: &mut table,
+            pv: vec![Vec::new(); MAX_PLY],
+        };
+        search
+            .table
+            .store(position, 2, probe_beta - 1, best, Bound::Exact);
+        assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
+        search
+            .table
+            .store(position, 2, probe_beta, best, Bound::Lower);
+        search.nodes = 0;
+        assert_eq!(
+            search.negamax(position, depth, 0, beta - 1, beta),
+            Some(beta)
+        );
+        assert_eq!(search.table.get(position).unwrap().depth, 2);
+        search.nodes = 0;
+        assert_eq!(search.negamax(position, depth, 0, beta - 2, beta), None);
     }
 
     #[test]

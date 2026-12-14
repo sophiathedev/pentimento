@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::board::{Action, Board, Color, Square, squares};
 use crate::eval::{CORNERS, difference, evaluate};
 use crate::perft::Rule;
-use crate::tt::{Bound, DEFAULT_HASH_MIB, Position, TranspositionTable};
+use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, TranspositionTable};
 
 const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
@@ -25,6 +25,8 @@ const PV_LMR_MARGIN: i32 = 28;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
+const DEEP_TT_MARGIN: i32 = 16;
+const DEEP_TT_ODD_MARGIN: i32 = 32;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -316,14 +318,22 @@ impl Search<'_> {
         };
         if let Some(hit) = entry
             && !pv_node
-            && hit.depth == depth
-            && match hit.bound {
-                Bound::Exact => true,
-                Bound::Lower => hit.score >= beta,
-                Bound::Upper => hit.score <= alpha,
-            }
         {
-            return Some(hit.score);
+            if hit.depth == depth
+                && match hit.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => hit.score >= beta,
+                    Bound::Upper => hit.score <= alpha,
+                }
+            {
+                return Some(hit.score);
+            }
+            if position.quiescence
+                && let Some(bound) = deeper_tt_cutoff(hit, depth, alpha, beta)
+                && u32::from(hit.depth) < 64 - position.board.count()
+            {
+                return Some(bound);
+            }
         }
 
         let board = position.board;
@@ -488,6 +498,29 @@ impl Search<'_> {
         line.clear();
         line.push(action);
         line.extend_from_slice(&after[0]);
+    }
+}
+
+fn deeper_tt_cutoff(hit: Entry, depth: u8, alpha: i32, beta: i32) -> Option<i32> {
+    if hit.depth <= depth
+        || hit.score.abs() >= TERMINAL_UNIT
+        || alpha.abs().max(beta.abs()) >= TERMINAL_UNIT
+    {
+        return None;
+    }
+    // A change in leaf parity needs more slack than an even depth gap.
+    let gap = hit.depth - depth;
+    let margin = if gap.is_multiple_of(2) {
+        DEEP_TT_MARGIN + 4 * i32::from(gap - 2)
+    } else {
+        DEEP_TT_ODD_MARGIN + 4 * i32::from(gap - 1)
+    };
+    if matches!(hit.bound, Bound::Exact | Bound::Lower) && hit.score >= beta + margin {
+        Some(beta)
+    } else if matches!(hit.bound, Bound::Exact | Bound::Upper) && hit.score <= alpha - margin {
+        Some(alpha)
+    } else {
+        None
     }
 }
 
@@ -811,6 +844,33 @@ mod tests {
         let entry = search.table.get(position).unwrap();
         assert_eq!(entry.score, alpha);
         assert!(matches!(entry.bound, Bound::Upper));
+    }
+
+    #[test]
+    fn deeper_tt_cutoffs_require_more_margin_when_parity_changes() {
+        let board = Board::start();
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        let square = squares(board.moves()).next().unwrap();
+        let mut table = TranspositionTable::new(1).unwrap();
+        for (score, bound, alpha, expected) in [
+            (32, Bound::Lower, 15, Some(16)),
+            (31, Bound::Lower, 15, None),
+            (32, Bound::Upper, 15, None),
+            (-32, Bound::Upper, -16, Some(-16)),
+            (-31, Bound::Upper, -16, None),
+            (-32, Bound::Exact, -16, Some(-16)),
+            (TERMINAL_UNIT, Bound::Exact, 15, None),
+        ] {
+            table.store(position, 6, score, square, bound);
+            let hit = table.get(position).unwrap();
+            assert_eq!(deeper_tt_cutoff(hit, 4, alpha, alpha + 1), expected);
+            assert_eq!(deeper_tt_cutoff(hit, 5, alpha, alpha + 1), None);
+            assert_eq!(deeper_tt_cutoff(hit, 6, alpha, alpha + 1), None);
+        }
+        table.store(position, 6, 48, square, Bound::Lower);
+        let hit = table.get(position).unwrap();
+        assert_eq!(deeper_tt_cutoff(hit, 5, 15, 16), Some(16));
+        assert_eq!(deeper_tt_cutoff(hit, 5, 16, 17), None);
     }
 
     #[test]

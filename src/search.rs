@@ -17,7 +17,7 @@ const SHALLOW_ORDER_MIN_MOVES: u32 = 7;
 const SHALLOW_ORDER_CANDIDATES: usize = 3;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
-const LMR_REDUCTION: u8 = 2;
+const ADAPTIVE_LMR_MIN_EMPTIES: u32 = 24;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
@@ -375,8 +375,10 @@ impl Search<'_> {
         let mut score = -INF;
         let mut skipped_reduced_move = false;
         let mut best = squares(moves).next().unwrap();
-        let first_reduced = first_reduced_move(depth, pv_node, ply)
-            .filter(|_| u32::from(depth) < 64 - board.count());
+        let empties = 64 - board.count();
+        let first_reduced =
+            first_reduced_move(depth, pv_node, ply).filter(|_| u32::from(depth) < empties);
+        let adaptive_lmr = !pv_node && empties >= ADAPTIVE_LMR_MIN_EMPTIES;
         for (index, square) in ordered(board, moves, preferred, depth).enumerate() {
             let child = position.play(square, depth > 2);
             if first_reduced.is_some_and(|first| index >= first)
@@ -391,7 +393,7 @@ impl Search<'_> {
                 };
                 let probe = -self.negamax(
                     child,
-                    depth - 1 - LMR_REDUCTION,
+                    depth - 1 - late_move_reduction(depth, index, adaptive_lmr),
                     ply + 1,
                     -probe_alpha - 1,
                     -probe_alpha,
@@ -493,6 +495,16 @@ fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
         0..LMR_MIN_DEPTH => None,
         LMR_MIN_DEPTH => Some(6),
         _ => Some(LMR_FIRST_MOVE),
+    }
+}
+
+fn late_move_reduction(depth: u8, index: usize, adaptive: bool) -> u8 {
+    // The first eligible moves at shallow depth get a more reliable probe.
+    match (adaptive, depth, index) {
+        (true, 4, 6..=7) | (true, 5, 3..=4) => 1,
+        (true, 12.., 10..) => 4,
+        (true, 8.., 6..) => 3,
+        _ => 2,
     }
 }
 
@@ -657,6 +669,25 @@ mod tests {
         assert_eq!(first_reduced_move(4, false, 1), Some(6));
         assert_eq!(first_reduced_move(5, false, 1), Some(3));
         assert_eq!(first_reduced_move(12, false, 1), Some(3));
+    }
+
+    #[test]
+    fn reductions_scale_with_depth_and_move_index_at_non_pv_nodes() {
+        for (depth, index, reduction) in [
+            (4, 6, 1),
+            (4, 8, 2),
+            (5, 4, 1),
+            (5, 5, 2),
+            (7, 6, 2),
+            (8, 5, 2),
+            (8, 6, 3),
+            (11, 10, 3),
+            (12, 10, 4),
+        ] {
+            assert_eq!(late_move_reduction(depth, index, true), reduction);
+            assert_eq!(late_move_reduction(depth, index, false), 2);
+            assert!(reduction < depth);
+        }
     }
 
     #[test]

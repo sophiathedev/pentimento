@@ -7,6 +7,7 @@ const H_FILE: u64 = A_FILE << 7;
 const FRONTIER_WEIGHT: i32 = 5;
 const POTENTIAL_MOBILITY_WEIGHT: i32 = 4;
 const X_SQUARE_WEIGHT: i32 = 22;
+const CORNER_MOBILITY_WEIGHT: i32 = 28;
 
 pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
@@ -27,7 +28,9 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     let (player, opponent) = board.bitboards();
     let occupied = player | opponent;
     let empty = !occupied;
-    let mobility = difference(moves, board.passed().moves());
+    let opponent_moves = board.passed().moves();
+    let mobility = difference(moves, opponent_moves);
+    let corner_mobility = difference(moves & CORNERS, opponent_moves & CORNERS);
     let potential = difference(empty & neighbors(opponent), empty & neighbors(player));
     let corners = difference(player & CORNERS, opponent & CORNERS);
     let exposed_x = exposed_x_squares(empty);
@@ -39,6 +42,7 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     14 * mobility + POTENTIAL_MOBILITY_WEIGHT * potential + 90 * corners + disc_weight * discs
         - FRONTIER_WEIGHT * exposed
         - X_SQUARE_WEIGHT * x_squares
+        + CORNER_MOBILITY_WEIGHT * corner_mobility
 }
 
 #[cfg(test)]
@@ -58,6 +62,19 @@ mod tests {
             }
             assert_eq!(neighbors(1u64 << source), expected);
         }
+    }
+
+    #[test]
+    fn legal_corner_breaks_a_tie_in_mobility() {
+        let diagram = format!("-OX{}", "-".repeat(61));
+        let black = Board::from_diagram(&diagram, crate::board::Color::Black).unwrap();
+        let white = black.passed();
+        assert_eq!(black.moves().count_ones(), 1);
+        assert_eq!(white.moves().count_ones(), 1);
+        assert_eq!(black.moves() & CORNERS, black.moves());
+        assert_eq!(white.moves() & CORNERS, 0);
+        assert_eq!(evaluate(black, black.moves()), CORNER_MOBILITY_WEIGHT);
+        assert_eq!(evaluate(white, white.moves()), -CORNER_MOBILITY_WEIGHT);
     }
 
     #[test]

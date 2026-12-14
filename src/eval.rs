@@ -1,5 +1,7 @@
 use crate::board::Board;
 
+pub mod patterns;
+
 pub(crate) const CORNERS: u64 = 0x8100_0000_0000_0081;
 const X_SQUARES: u64 = 0x0042_0000_0000_4200;
 const A_FILE: u64 = 0x0101_0101_0101_0101;
@@ -25,6 +27,16 @@ fn exposed_x_squares(empty: u64) -> u64 {
 
 /// Static score from the side to move. `moves` is that side's legal move mask.
 pub fn evaluate(board: Board, moves: u64) -> i32 {
+    let empties = 64 - board.count();
+    handcrafted(board, moves, empties) + patterns::evaluate(board, empties)
+}
+
+/// The static score used as the baseline when fitting the pattern tables.
+pub fn evaluate_handcrafted(board: Board, moves: u64) -> i32 {
+    handcrafted(board, moves, 64 - board.count())
+}
+
+fn handcrafted(board: Board, moves: u64, empties: u32) -> i32 {
     let (player, opponent) = board.bitboards();
     let occupied = player | opponent;
     let empty = !occupied;
@@ -38,7 +50,7 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     let frontier = neighbors(empty);
     let exposed = difference(player & frontier, opponent & frontier);
     let discs = difference(player, opponent);
-    let disc_weight = if occupied.count_ones() >= 48 { 4 } else { 0 };
+    let disc_weight = if empties <= 16 { 4 } else { 0 };
     14 * mobility + POTENTIAL_MOBILITY_WEIGHT * potential + 90 * corners + disc_weight * discs
         - FRONTIER_WEIGHT * exposed
         - X_SQUARE_WEIGHT * x_squares
@@ -73,17 +85,23 @@ mod tests {
         assert_eq!(white.moves().count_ones(), 1);
         assert_eq!(black.moves() & CORNERS, black.moves());
         assert_eq!(white.moves() & CORNERS, 0);
-        assert_eq!(evaluate(black, black.moves()), CORNER_MOBILITY_WEIGHT);
-        assert_eq!(evaluate(white, white.moves()), -CORNER_MOBILITY_WEIGHT);
+        assert_eq!(
+            evaluate_handcrafted(black, black.moves()),
+            CORNER_MOBILITY_WEIGHT
+        );
+        assert_eq!(
+            evaluate_handcrafted(white, white.moves()),
+            -CORNER_MOBILITY_WEIGHT
+        );
     }
 
     #[test]
     fn potential_mobility_favors_the_side_with_more_distinct_targets() {
         let board = Board::start().play(crate::board::Square::parse("d3").unwrap());
         // White has eight more potential targets and three fewer frontier discs.
-        assert_eq!(evaluate(board, board.moves()), 8 * 4 + 3 * 5);
+        assert_eq!(evaluate_handcrafted(board, board.moves()), 8 * 4 + 3 * 5);
         let board = board.passed();
-        assert_eq!(evaluate(board, board.moves()), -(8 * 4 + 3 * 5));
+        assert_eq!(evaluate_handcrafted(board, board.moves()), -(8 * 4 + 3 * 5));
     }
 
     #[test]

@@ -221,6 +221,7 @@ impl Board {
         }
     }
 
+    #[inline]
     pub fn symmetry(self, symmetry: u8) -> Self {
         Self {
             player: transform(self.player, symmetry),

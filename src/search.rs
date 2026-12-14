@@ -18,7 +18,7 @@ const LMR_REDUCTION: u8 = 2;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
-const PROBCUT_MIN_DEPTH: u8 = 7;
+const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
@@ -388,10 +388,15 @@ impl Search<'_> {
 }
 
 fn probcut_margin(empties: u32, depth: u8) -> i32 {
-    let phase_margin = match empties {
-        44.. => 64,
-        32..=43 => 104,
-        _ => 152,
+    let (shallow_margin, deep_margin) = match empties {
+        44.. => (56, 64),
+        32..=43 => (88, 104),
+        _ => (112, 152),
+    };
+    let phase_margin = if depth == PROBCUT_MIN_DEPTH {
+        shallow_margin
+    } else {
+        deep_margin
     };
     phase_margin + 8 * i32::from(depth.saturating_sub(10))
 }
@@ -528,9 +533,11 @@ mod tests {
         let board = Board::start();
         let position = Position::new(board, Color::Black, Rule::Othello);
         let best = squares(board.moves()).next().unwrap();
-        let depth = 8;
+        let depth = PROBCUT_MIN_DEPTH;
         let beta = -200;
         let probe_beta = beta + probcut_margin(60, depth);
+        assert_eq!(probe_beta, beta + 56);
+        assert_eq!(probcut_margin(60, depth + 1), 64);
         let mut table = TranspositionTable::new(1).unwrap();
         let mut search = Search {
             rule: Rule::Othello,
@@ -562,6 +569,8 @@ mod tests {
         assert_eq!(search.table.get(position).unwrap().depth, 2);
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth, 0, beta - 2, beta), None);
+        search.nodes = 0;
+        assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
     }
 
     #[test]

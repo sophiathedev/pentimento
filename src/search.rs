@@ -20,6 +20,7 @@ const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
+const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -306,6 +307,7 @@ impl Search<'_> {
             return Some(evaluate(board, moves));
         }
 
+        let mut preferred = entry.map(|hit| hit.best());
         if !pv_node && depth >= PROBCUT_MIN_DEPTH && beta.abs() < TERMINAL_UNIT {
             let empties = 64 - board.count();
             if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
@@ -319,17 +321,42 @@ impl Search<'_> {
                     if probe >= probe_beta {
                         return Some(beta);
                     }
+                    let verify_depth = probe_depth + 2;
+                    if depth >= MULTI_PROBCUT_MIN_DEPTH
+                        && entry.is_none_or(|hit| hit.depth <= verify_depth)
+                    {
+                        let verify_beta = beta + probcut_verification_margin(empties, depth);
+                        // A much weaker first probe rarely pays for a second search.
+                        if probe >= verify_beta {
+                            let verify = self.negamax(
+                                position,
+                                verify_depth,
+                                ply,
+                                verify_beta - 1,
+                                verify_beta,
+                            )?;
+                            if verify >= verify_beta
+                                && let Some(hit) = self.table.get(position)
+                                && hit.depth == verify_depth
+                                && matches!(hit.bound, Bound::Exact | Bound::Lower)
+                                && hit.score >= verify_beta
+                            {
+                                // Try this move first so it reaches full depth before any cutoff.
+                                preferred = Some(hit.best());
+                            }
+                        }
+                    }
                 }
             }
         }
 
         let original_alpha = alpha;
         let mut score = -INF;
+        let mut skipped_reduced_move = false;
         let mut best = squares(moves).next().unwrap();
         let first_reduced = first_reduced_move(depth, pv_node, ply)
             .filter(|_| u32::from(depth) < 64 - board.count());
-        for (index, square) in ordered(board, moves, entry.map(|hit| hit.best()), depth).enumerate()
-        {
+        for (index, square) in ordered(board, moves, preferred, depth).enumerate() {
             let child = position.play(square, depth > 2);
             if first_reduced.is_some_and(|first| index >= first)
                 && square.bit() & CORNERS == 0
@@ -349,6 +376,7 @@ impl Search<'_> {
                     -probe_alpha,
                 )?;
                 if probe <= probe_alpha {
+                    skipped_reduced_move = true;
                     continue;
                 }
             }
@@ -365,6 +393,12 @@ impl Search<'_> {
                 break;
             }
         }
+        // Skipped moves were screened against alpha. Preserve that upper bound on a fail-low.
+        let score = if skipped_reduced_move {
+            score.max(original_alpha)
+        } else {
+            score
+        };
         if depth >= 2 {
             let bound = if score <= original_alpha {
                 Bound::Upper
@@ -399,6 +433,15 @@ fn probcut_margin(empties: u32, depth: u8) -> i32 {
         deep_margin
     };
     phase_margin + 8 * i32::from(depth.saturating_sub(10))
+}
+
+fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
+    let phase_margin = match empties {
+        44.. => 44,
+        32..=43 => 88,
+        _ => 112,
+    };
+    phase_margin + 8 * i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH))
 }
 
 fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
@@ -529,7 +572,43 @@ mod tests {
     }
 
     #[test]
-    fn probcut_requires_a_shallow_fail_high_and_keeps_its_bound_shallow() {
+    fn shallow_lmr_fail_low_keeps_the_bound_of_skipped_moves() {
+        let board = Board::from_diagram(
+            "------------XO-----XXXX----XXXX----OXXOO--OOOOO-----------------",
+            Color::Black,
+        )
+        .unwrap();
+        let depth = 4;
+        let alpha = reference(board, depth);
+        assert_eq!(alpha, 50);
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        let mut table = TranspositionTable::new(1).unwrap();
+        let mut search = Search {
+            rule: Rule::Othello,
+            stop: &AtomicBool::new(false),
+            start: Instant::now(),
+            limits: Limits {
+                depth,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            nodes: 0,
+            table: &mut table,
+            pv: vec![Vec::new(); MAX_PLY],
+        };
+        assert_eq!(
+            search.negamax(position, depth, 0, alpha, alpha + 1),
+            Some(alpha)
+        );
+        let entry = search.table.get(position).unwrap();
+        assert_eq!(entry.score, alpha);
+        assert!(matches!(entry.bound, Bound::Upper));
+    }
+
+    #[test]
+    fn probcut_probes_keep_their_bounds_shallow() {
         let board = Board::start();
         let position = Position::new(board, Color::Black, Rule::Othello);
         let best = squares(board.moves()).next().unwrap();
@@ -571,6 +650,40 @@ mod tests {
         assert_eq!(search.negamax(position, depth, 0, beta - 2, beta), None);
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
+
+        let depth = MULTI_PROBCUT_MIN_DEPTH;
+        let beta = -64;
+        let threshold = beta + probcut_margin(60, depth);
+        let verify_beta = beta + probcut_verification_margin(60, depth);
+        search
+            .table
+            .store(position, 4, verify_beta, best, Bound::Lower);
+        search.limits.nodes = None;
+        search.nodes = 0;
+        let first = search
+            .negamax(position, 2, 0, threshold - 1, threshold)
+            .unwrap();
+        assert!((verify_beta..threshold).contains(&first));
+
+        let before_verification = search.nodes + 1;
+        search.limits.nodes = Some(before_verification);
+        search.nodes = 0;
+        assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
+        search.limits.nodes = Some(before_verification + 1);
+        search.nodes = 0;
+        assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
+        assert_eq!(search.nodes, before_verification + 1);
+        assert_eq!(search.table.get(position).unwrap().depth, 4);
+
+        let board = Board::from_diagram(
+            "------------------XO-O-X---XXOXX---OOOXO---OXXO--------O--------",
+            Color::Black,
+        )
+        .unwrap();
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        search.limits.nodes = None;
+        let beta = -16;
+        assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use crate::board::Board;
 
 pub(crate) const CORNERS: u64 = 0x8100_0000_0000_0081;
+const X_SQUARES: u64 = 0x0042_0000_0000_4200;
 const A_FILE: u64 = 0x0101_0101_0101_0101;
 const H_FILE: u64 = A_FILE << 7;
 const FRONTIER_WEIGHT: i32 = 5;
 const POTENTIAL_MOBILITY_WEIGHT: i32 = 4;
+const X_SQUARE_WEIGHT: i32 = 22;
 
 pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
@@ -16,6 +18,10 @@ fn neighbors(bits: u64) -> u64 {
     horizontal | (row << 8) | (row >> 8)
 }
 
+fn exposed_x_squares(empty: u64) -> u64 {
+    neighbors(empty & CORNERS) & X_SQUARES
+}
+
 /// Static score from the side to move. `moves` is that side's legal move mask.
 pub fn evaluate(board: Board, moves: u64) -> i32 {
     let (player, opponent) = board.bitboards();
@@ -24,12 +30,15 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     let mobility = difference(moves, board.passed().moves());
     let potential = difference(empty & neighbors(opponent), empty & neighbors(player));
     let corners = difference(player & CORNERS, opponent & CORNERS);
+    let exposed_x = exposed_x_squares(empty);
+    let x_squares = difference(player & exposed_x, opponent & exposed_x);
     let frontier = neighbors(empty);
     let exposed = difference(player & frontier, opponent & frontier);
     let discs = difference(player, opponent);
     let disc_weight = if occupied.count_ones() >= 48 { 4 } else { 0 };
     14 * mobility + POTENTIAL_MOBILITY_WEIGHT * potential + 90 * corners + disc_weight * discs
         - FRONTIER_WEIGHT * exposed
+        - X_SQUARE_WEIGHT * x_squares
 }
 
 #[cfg(test)]
@@ -58,5 +67,17 @@ mod tests {
         assert_eq!(evaluate(board, board.moves()), 8 * 4 + 3 * 5);
         let board = board.passed();
         assert_eq!(evaluate(board, board.moves()), -(8 * 4 + 3 * 5));
+    }
+
+    #[test]
+    fn x_square_is_exposed_only_while_its_corner_is_empty() {
+        for (corner, x_square) in [(0, 9), (7, 14), (56, 49), (63, 54)] {
+            assert_eq!(exposed_x_squares(1 << corner), 1 << x_square);
+            assert_eq!(
+                exposed_x_squares(!(1 << corner)),
+                X_SQUARES ^ (1 << x_square)
+            );
+        }
+        assert_eq!(exposed_x_squares(!CORNERS), 0);
     }
 }

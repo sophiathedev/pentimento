@@ -14,6 +14,9 @@ const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
 const LMR_REDUCTION: u8 = 2;
+const PV_LMR_MIN_DEPTH: u8 = 6;
+const PV_LMR_FIRST_MOVE: usize = 7;
+const PV_LMR_MARGIN: i32 = 28;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -303,19 +306,29 @@ impl Search<'_> {
         let original_alpha = alpha;
         let mut score = -INF;
         let mut best = squares(moves).next().unwrap();
-        let reduce = !pv_node
-            && depth >= LMR_MIN_DEPTH
-            && u32::from(depth) < 64 - board.count()
-            && alpha.abs() < TERMINAL_UNIT;
-        let first_reduced = first_reduced_move(depth);
+        let first_reduced = first_reduced_move(depth, pv_node, ply)
+            .filter(|_| u32::from(depth) < 64 - board.count());
         for (index, square) in ordered(board, moves, entry.map(|hit| hit.best()), depth).enumerate()
         {
             let child = position.play(square, depth > 2);
-            if reduce && index >= first_reduced && square.bit() & CORNERS == 0 {
-                // Keep leaf parity and verify every reduced probe that raises alpha.
-                let probe =
-                    -self.negamax(child, depth - 1 - LMR_REDUCTION, ply + 1, -beta, -alpha)?;
-                if probe <= alpha {
+            if first_reduced.is_some_and(|first| index >= first)
+                && square.bit() & CORNERS == 0
+                && alpha.abs() < TERMINAL_UNIT
+            {
+                // A PV probe must miss alpha by a margin before skipping full depth.
+                let probe_alpha = if pv_node {
+                    alpha - PV_LMR_MARGIN
+                } else {
+                    alpha
+                };
+                let probe = -self.negamax(
+                    child,
+                    depth - 1 - LMR_REDUCTION,
+                    ply + 1,
+                    -probe_alpha - 1,
+                    -probe_alpha,
+                )?;
+                if probe <= probe_alpha {
                     continue;
                 }
             }
@@ -354,12 +367,14 @@ impl Search<'_> {
     }
 }
 
-fn first_reduced_move(depth: u8) -> usize {
-    // Keep more full-depth moves when the reduced probe is only one ply.
-    if depth == LMR_MIN_DEPTH {
-        6
-    } else {
-        LMR_FIRST_MOVE
+fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
+    if pv_node {
+        return (ply != 0 && depth >= PV_LMR_MIN_DEPTH).then_some(PV_LMR_FIRST_MOVE);
+    }
+    match depth {
+        0..LMR_MIN_DEPTH => None,
+        LMR_MIN_DEPTH => Some(6),
+        _ => Some(LMR_FIRST_MOVE),
     }
 }
 
@@ -454,9 +469,17 @@ mod tests {
 
     #[test]
     fn shallow_lmr_waits_until_the_seventh_move() {
-        assert_eq!(first_reduced_move(4), 6);
-        assert_eq!(first_reduced_move(5), 3);
-        assert_eq!(first_reduced_move(12), 3);
+        assert_eq!(first_reduced_move(3, false, 1), None);
+        assert_eq!(first_reduced_move(4, false, 1), Some(6));
+        assert_eq!(first_reduced_move(5, false, 1), Some(3));
+        assert_eq!(first_reduced_move(12, false, 1), Some(3));
+    }
+
+    #[test]
+    fn pv_reduction_is_reserved_for_very_late_moves_below_root() {
+        assert_eq!(first_reduced_move(6, true, 0), None);
+        assert_eq!(first_reduced_move(5, true, 1), None);
+        assert_eq!(first_reduced_move(6, true, 1), Some(7));
     }
 
     #[test]

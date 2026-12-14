@@ -11,6 +11,7 @@ const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
+const CORNER_REPLY_PENALTY: u32 = 2;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
 const LMR_REDUCTION: u8 = 2;
@@ -403,10 +404,10 @@ fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
     let mut ranked = [(0, 0); 64];
     let len = moves.count_ones() as usize;
     for (entry, square) in ranked.iter_mut().zip(squares(moves)) {
-        *entry = (
-            board.play(square).moves().count_ones() as u8,
-            square.index() as u8,
-        );
+        let replies = board.play(square).moves();
+        let mobility =
+            replies.count_ones() + CORNER_REPLY_PENALTY * (replies & CORNERS).count_ones();
+        *entry = (mobility as u8, square.index() as u8);
     }
     ranked[..len].sort_unstable();
     ranked
@@ -465,6 +466,25 @@ mod tests {
             .collect();
         assert!(counts.is_sorted());
         assert!(counts.first() < counts.last());
+    }
+
+    #[test]
+    fn mobility_order_prioritizes_denial_of_a_corner_reply() {
+        let board = Board::from_diagram(
+            "----OOO----OO-----XXOX-----XOO-X---XO-X--XXOOX-----O-------O----",
+            Color::White,
+        )
+        .unwrap();
+        let risky = Square::parse("b2").unwrap();
+        let safe = Square::parse("f2").unwrap();
+        let moves = risky.bit() | safe.bit();
+        assert_eq!(board.moves() & moves, moves);
+        let risky_replies = board.play(risky).moves();
+        let safe_replies = board.play(safe).moves();
+        assert_eq!(risky_replies.count_ones() + 1, safe_replies.count_ones());
+        assert_ne!(risky_replies & CORNERS, 0);
+        assert_eq!(safe_replies & CORNERS, 0);
+        assert!(rank_by_mobility(board, moves).eq([safe, risky]));
     }
 
     #[test]

@@ -160,12 +160,13 @@ if [[ -z $openings ]]; then
             printf "%s%s", (i == 1 ? "" : " "), substr($0, i, 2)
         print ""
     }' "$xot" > "$openings"
-    opening_seed=${opening_seed:-20261210}
+    opening_seed=$(date '+%Y%m%d%H%M%S')
 fi
 if [[ -n $opening_seed ]]; then
     match_options+=(--opening-seed "$opening_seed")
 fi
 
+printf 'Seed %s\n' "$opening_seed" >&2
 mkdir "$run/base"
 printf 'Baseline %s\nCandidate %s (working tree)\nOpenings %s\nResults %s\n' "$baseline" "$root" "$openings" "$run" >&2
 

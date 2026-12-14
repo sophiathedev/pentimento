@@ -14,7 +14,7 @@ Usage: ${0##*/} <baseline-commit> [options]
   --evalfile PATH          Candidate EvalFile (alias: --candidate-evalfile)
   --baseline-evalfile PATH Baseline EvalFile
   --openings PATH          Opening suite (default: XOT large, 10784 positions)
-  --opening-seed N         Shuffle seed (default for XOT: 20261210; 0 disables)
+  --opening-seed N         Shuffle seed (default for XOT: current timestamp; 0 disables)
   --elo0 E --elo1 E --alpha P --beta P --draw-rate P
   --timeout MS --max-plies N --json
   --candidate-options 'Name=Value;Name=Value'
@@ -160,7 +160,7 @@ if [[ -z $openings ]]; then
             printf "%s%s", (i == 1 ? "" : " "), substr($0, i, 2)
         print ""
     }' "$xot" > "$openings"
-    opening_seed=$(date '+%Y%m%d%H%M%S')
+    opening_seed=${opening_seed:-$(date '+%Y%m%d%H%M%S')}
 fi
 if [[ -n $opening_seed ]]; then
     match_options+=(--opening-seed "$opening_seed")

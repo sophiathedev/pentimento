@@ -1204,10 +1204,23 @@ mod tests {
             |iteration| {
                 assert_eq!(iteration.score, reference(leaf.passed(), 1));
                 assert!(iteration.seldepth >= 4);
-                assert!(matches!(
-                    iteration.pv.as_slice(),
-                    [Action::Play(_), Action::Pass, Action::Play(_), Action::Pass]
-                ));
+                let [
+                    Action::Play(first),
+                    Action::Pass,
+                    Action::Play(reply),
+                    rest @ ..,
+                ] = iteration.pv.as_slice()
+                else {
+                    panic!("expected the forced pass and the extended reply");
+                };
+                assert_eq!(*first, root);
+                assert_ne!(leaf.passed().moves() & reply.bit(), 0);
+                let expected_tail: &[Action] = if leaf.passed().play(*reply).can_pass() {
+                    &[Action::Pass]
+                } else {
+                    &[]
+                };
+                assert_eq!(rest, expected_tail);
             },
         );
         assert_eq!(result, Some(Action::Play(root)));

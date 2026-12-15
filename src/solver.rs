@@ -247,7 +247,8 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 } else {
                     // The child is from the opponent's viewpoint. Lower scores sort first.
                     let pattern = if use_patterns {
-                        (patterns::evaluate(board, remaining - 1) / PATTERN_ORDER_DIVISOR) as i16
+                        (patterns::evaluate_ordering(board, remaining - 1) / PATTERN_ORDER_DIVISOR)
+                            as i16
                     } else {
                         0
                     };

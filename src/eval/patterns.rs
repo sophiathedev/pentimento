@@ -2,9 +2,14 @@ use crate::board::Board;
 
 pub const PHASES: usize = 4;
 pub const STATES: usize = 3usize.pow(8);
-pub const WEIGHTS_PER_PHASE: usize = 2 * STATES;
+pub const LEGACY_WEIGHTS_PER_PHASE: usize = 2 * STATES;
+pub const CORNER_STATES: usize = 3usize.pow(9);
+pub const WEIGHTS_PER_PHASE: usize = LEGACY_WEIGHTS_PER_PHASE + CORNER_STATES;
+pub const FEATURES: usize = 16;
 // Signed byte tables from fit_patterns 20000 15213 8, ordered by phase, family and ternary ID.
-const WEIGHTS: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
+const LEGACY_WEIGHTS: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
+// Fit on 6,000 XOT openings with seed 35190 and the depth-5 legacy evaluator as teacher.
+const WEIGHTS: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns-v2.bin");
 
 const TRITS: [u16; 256] = {
     let mut codes = [0; 256];
@@ -27,6 +32,23 @@ const ROW_TRITS: [u64; 256] = {
         let left = TRITS[bits & 15] as u64;
         let right = TRITS[(bits as u8).reverse_bits() as usize & 15] as u64;
         codes[bits] = row | (left << FIELD_BITS) | (right << (2 * FIELD_BITS));
+        bits += 1;
+    }
+    codes
+};
+
+const CORNER_TRITS: [[u16; 2]; 512] = {
+    let mut codes = [[0; 2]; 512];
+    let mut bits = 0;
+    while bits < codes.len() {
+        let mut row = 0;
+        while row < 3 {
+            let mask = (bits >> (3 * row)) & 7;
+            let mirrored = (mask as u8).reverse_bits() >> 5;
+            codes[bits][0] += TRITS[mask] * 27u16.pow(row as u32);
+            codes[bits][1] += TRITS[mirrored as usize] * 27u16.pow(row as u32);
+            row += 1;
+        }
         bits += 1;
     }
     codes
@@ -61,19 +83,42 @@ fn encode(player: u8, opponent: u8) -> u16 {
     TRITS[usize::from(player)] + 2 * TRITS[usize::from(opponent)]
 }
 
-/// Raw indices into two shared families, with four edges followed by eight oriented corners.
+#[inline(always)]
+fn corner3<const RIGHT: bool>(player: u64, opponent: u64) -> u16 {
+    fn pack(bits: u64) -> usize {
+        ((bits & 7) | ((bits >> 5) & 0x38) | ((bits >> 10) & 0x1c0)) as usize
+    }
+    let shift = if RIGHT { 5 } else { 0 };
+    CORNER_TRITS[pack(player >> shift)][RIGHT as usize]
+        + 2 * CORNER_TRITS[pack(opponent >> shift)][RIGHT as usize]
+}
+
 #[inline]
-pub fn indices(board: Board) -> [u16; 12] {
+fn corner_indices(player: u64, opponent: u64) -> [u16; 4] {
+    let top = (player.swap_bytes(), opponent.swap_bytes());
+    [
+        corner3::<false>(player, opponent),
+        corner3::<true>(player, opponent),
+        corner3::<false>(top.0, top.1),
+        corner3::<true>(top.0, top.1),
+    ]
+}
+
+/// Four edges, eight oriented 2×4 corners and four 3×3 corners.
+#[inline]
+pub fn indices(board: Board) -> [u16; FEATURES] {
     let (player, opponent) = board.bitboards();
+    let corners = corner_indices(player, opponent);
     let (player_t, opponent_t) = board.symmetry(4).bitboards();
     let player = bands(player, player_t);
     let opponent = bands(opponent, opponent_t);
-    let mut indices = [0; 12];
+    let mut indices = [0; FEATURES];
     for edge in 0..4 {
         let (p, o) = (player[edge], opponent[edge]);
         indices[edge] = encode(p as u8, o as u8);
         indices[4 + 2 * edge] = STATES as u16 + encode(left_corner(p), left_corner(o));
         indices[5 + 2 * edge] = STATES as u16 + encode(right_corner(p), right_corner(o));
+        indices[12 + edge] = LEGACY_WEIGHTS_PER_PHASE as u16 + corners[edge];
     }
     indices
 }
@@ -82,6 +127,23 @@ pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
     let phase = phase(empties);
     let weights = &WEIGHTS[phase * WEIGHTS_PER_PHASE..(phase + 1) * WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();
+    let corners = &weights[LEGACY_WEIGHTS_PER_PHASE..];
+    edge_and_corner_scores(weights, player, opponent)
+        + corner_indices(player, opponent)
+            .into_iter()
+            .map(|index| i32::from(corners[usize::from(index)] as i8))
+            .sum::<i32>()
+}
+
+pub(crate) fn evaluate_ordering(board: Board, empties: u32) -> i32 {
+    let offset = phase(empties) * LEGACY_WEIGHTS_PER_PHASE;
+    let weights = &LEGACY_WEIGHTS[offset..offset + LEGACY_WEIGHTS_PER_PHASE];
+    let (player, opponent) = board.bitboards();
+    edge_and_corner_scores(weights, player, opponent)
+}
+
+#[inline]
+fn edge_and_corner_scores(weights: &[u8], player: u64, opponent: u64) -> i32 {
     band_score(weights, player as u16, opponent as u16)
         + band_score(
             weights,
@@ -184,6 +246,20 @@ mod tests {
             ids[10],
             STATES as u16 + encode_squares(&[7, 15, 23, 31, 6, 14, 22, 30])
         );
+        for (i, cells) in [
+            [0, 1, 2, 8, 9, 10, 16, 17, 18],
+            [7, 6, 5, 15, 14, 13, 23, 22, 21],
+            [56, 57, 58, 48, 49, 50, 40, 41, 42],
+            [63, 62, 61, 55, 54, 53, 47, 46, 45],
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                ids[12 + i],
+                LEGACY_WEIGHTS_PER_PHASE as u16 + encode_squares(cells)
+            );
+        }
         let empties = 64 - board.count();
         for symmetry in 0..8 {
             assert_eq!(

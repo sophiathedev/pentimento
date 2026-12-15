@@ -1,14 +1,16 @@
 pub use crate::board::Action;
 use crate::board::{Board, Square, squares};
+use crate::eval::{CORNERS, patterns};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const MAX_EMPTIES: u32 = 18;
 pub const TIMED_MAX_EMPTIES: u32 = MAX_EMPTIES + 1;
 const INF: i8 = 65;
-const CORNERS: u64 = 0x8100_0000_0000_0081;
 const TABLE_BITS: u32 = 17;
 const MIN_TT_EMPTIES: u32 = 7;
+const MIN_PATTERN_ORDER_EMPTIES: u32 = 11;
+const PATTERN_ORDER_DIVISOR: i32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Solution {
@@ -105,20 +107,14 @@ impl<F: FnMut(u64) -> bool> Search<F> {
             return None;
         }
         let remaining = empties.count_ones();
-        if remaining == 1 {
-            return Some(self.last(board, squares(empties).next().unwrap()));
+        match remaining {
+            1 => return Some(self.last(board, squares(empties).next().unwrap())),
+            2 => return Some(self.last_two(board, empties, alpha, beta)),
+            3 => return self.last_small::<false>(board, empties, alpha, beta),
+            4 => return self.last_small::<true>(board, empties, alpha, beta),
+            _ => {}
         }
         self.nodes += 1;
-        if remaining == 2 {
-            if let Some((score, square)) = self.last_pair(board, empties, beta) {
-                return Some((score, Action::Play(square)));
-            }
-            if let Some((score, _)) = self.last_pair(board.passed(), empties, -alpha) {
-                self.nodes += 1;
-                return Some((-score, Action::Pass));
-            }
-            return Some((margin(board), Action::GameOver));
-        }
         let moves = moves.unwrap_or_else(|| board.moves());
         if moves == 0 {
             let passed = board.passed();
@@ -180,6 +176,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 order: 0,
             }; TIMED_MAX_EMPTIES as usize];
             let count = moves.count_ones() as usize;
+            let use_patterns = remaining >= MIN_PATTERN_ORDER_EMPTIES && count > 1;
             for (child, square) in children.iter_mut().zip(squares(moves)) {
                 let board = board.play(square);
                 let replies = board.moves();
@@ -187,9 +184,16 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 let order = if entry.is_some_and(|hit| hit.best == square) {
                     -1024
                 } else {
+                    // The child is from the opponent's viewpoint. Lower scores sort first.
+                    let pattern = if use_patterns {
+                        (patterns::evaluate(board, remaining - 1) / PATTERN_ORDER_DIVISOR) as i16
+                    } else {
+                        0
+                    };
                     8 * replies.count_ones() as i16 + 8 * (replies & CORNERS).count_ones() as i16
                         - 32 * i16::from(square_bit & CORNERS != 0)
                         - 4 * i16::from(square_bit & odd != 0)
+                        + pattern
                 };
                 *child = Child {
                     board,
@@ -230,6 +234,74 @@ impl<F: FnMut(u64) -> bool> Search<F> {
             });
         }
         Some((score, Action::Play(best)))
+    }
+
+    fn last_small<const FOUR: bool>(
+        &mut self,
+        board: Board,
+        empties: u64,
+        alpha: i8,
+        beta: i8,
+    ) -> Option<(i8, Action)> {
+        self.nodes += 1;
+        let priority = empties & (CORNERS | odd_quadrants(empties));
+        for passed in [false, true] {
+            let (position, mut alpha, beta) = if passed {
+                (board.passed(), -beta, -alpha)
+            } else {
+                (board, alpha, beta)
+            };
+            let mut best = None;
+            let mut score = -INF;
+            for square in squares(priority).chain(squares(empties ^ priority)) {
+                let flips = position.flips(square);
+                if flips == 0 {
+                    continue;
+                }
+                if passed && best.is_none() {
+                    self.nodes += 1;
+                }
+                if !(self.alive)(self.nodes) {
+                    return None;
+                }
+                let child = position.play_flipped(square, flips);
+                let rest = empties ^ square.bit();
+                let value = if FOUR {
+                    -self.last_small::<false>(child, rest, -beta, -alpha)?.0
+                } else {
+                    -self.last_two(child, rest, -beta, -alpha).0
+                };
+                if value > score {
+                    score = value;
+                    best = Some(square);
+                }
+                if score >= beta {
+                    break;
+                }
+                alpha = alpha.max(score);
+            }
+            if let Some(square) = best {
+                return Some(if passed {
+                    (-score, Action::Pass)
+                } else {
+                    (score, Action::Play(square))
+                });
+            }
+        }
+        Some((margin(board), Action::GameOver))
+    }
+
+    #[inline]
+    fn last_two(&mut self, board: Board, empties: u64, alpha: i8, beta: i8) -> (i8, Action) {
+        self.nodes += 1;
+        if let Some((score, square)) = self.last_pair(board, empties, beta) {
+            return (score, Action::Play(square));
+        }
+        if let Some((score, _)) = self.last_pair(board.passed(), empties, -alpha) {
+            self.nodes += 1;
+            return (-score, Action::Pass);
+        }
+        (margin(board), Action::GameOver)
     }
 
     #[inline]
@@ -340,6 +412,65 @@ mod tests {
             (white.action, white.margin),
             (Action::Play(Square::parse("a1").unwrap()), 12)
         );
+    }
+
+    #[test]
+    fn specialized_leaves_match_exhaustive_search() {
+        fn exhaustive(board: Board) -> i8 {
+            let moves = board.moves();
+            if moves == 0 {
+                return if board.can_pass() {
+                    -exhaustive(board.passed())
+                } else {
+                    margin(board)
+                };
+            }
+            squares(moves)
+                .map(|square| -exhaustive(board.play(square)))
+                .max()
+                .unwrap()
+        }
+
+        let mut seed = 15213u64;
+        for _ in 0..64 {
+            let mut board = Board::start();
+            while board.count() < 60 {
+                let moves = board.moves();
+                if moves == 0 {
+                    if !board.can_pass() {
+                        break;
+                    }
+                    board = board.passed();
+                    continue;
+                }
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let index = (seed >> 32) as usize % moves.count_ones() as usize;
+                board = board.play(squares(moves).nth(index).unwrap());
+            }
+            if board.count() != 60 {
+                continue;
+            }
+            for position in [board, board.passed()] {
+                let result = solve(position).unwrap();
+                assert_eq!(result.margin, exhaustive(position));
+                match result.action {
+                    Action::Play(square) => {
+                        assert_ne!(position.moves() & square.bit(), 0);
+                        assert_eq!(result.margin, -exhaustive(position.play(square)));
+                    }
+                    Action::Pass => assert!(position.can_pass()),
+                    Action::GameOver => assert_eq!(position.moves() | position.passed().moves(), 0),
+                }
+            }
+        }
+
+        for empties in 3..=4 {
+            let diagram = format!("XO{}{}", "-".repeat(empties), "X".repeat(62 - empties));
+            let board = Board::from_diagram(&diagram, Color::White).unwrap();
+            assert!(board.can_pass());
+            assert_eq!(solve(board).unwrap().action, Action::Pass);
+            assert_eq!(solve(board).unwrap().margin, -((65 - empties) as i8));
+        }
     }
 
     #[test]

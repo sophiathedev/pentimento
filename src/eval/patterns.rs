@@ -78,7 +78,7 @@ pub fn indices(board: Board) -> [u16; 12] {
     indices
 }
 
-pub(super) fn evaluate(board: Board, empties: u32) -> i32 {
+pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
     let phase = phase(empties);
     let weights = &WEIGHTS[phase * WEIGHTS_PER_PHASE..(phase + 1) * WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();

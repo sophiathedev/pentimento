@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::{Action, Board, Color, Square, squares};
-use crate::eval::{CORNERS, difference, evaluate, evaluate_with_moves};
+use crate::eval::{CORNERS, difference, evaluate, evaluate_with_moves, neighbors};
 use crate::perft::Rule;
 use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, TranspositionTable};
 
@@ -664,19 +664,23 @@ fn root_order(
 }
 
 fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
-    let mut ranked = [(0, 0); 64];
+    let mut ranked = [(0, 0, 0); 64];
     let len = moves.count_ones() as usize;
     for (entry, square) in ranked.iter_mut().zip(squares(moves)) {
-        let replies = board.play(square).moves();
+        let child = board.play(square);
+        let replies = child.moves();
         let mobility =
             replies.count_ones() + CORNER_REPLY_PENALTY * (replies & CORNERS).count_ones();
-        *entry = (mobility as u8, square.index() as u8);
+        let (player, opponent) = child.bitboards();
+        // In the child, opponent holds the discs of the side that just moved.
+        let potential = (!(player | opponent) & neighbors(opponent)).count_ones();
+        *entry = (mobility as u8, potential as u8, square.index() as u8);
     }
     ranked[..len].sort_unstable();
     ranked
         .into_iter()
         .take(len)
-        .map(|(_, square)| Square::from_index(square))
+        .map(|(_, _, square)| Square::from_index(square))
 }
 
 fn terminal(board: Board) -> i32 {
@@ -756,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn mobility_order_prioritizes_denial_of_a_corner_reply() {
+    fn mobility_order_prioritizes_corner_safety_then_potential_replies() {
         let board = Board::from_diagram(
             "----OOO----OO-----XXOX-----XOO-X---XO-X--XXOOX-----O-------O----",
             Color::White,
@@ -772,6 +776,17 @@ mod tests {
         assert_ne!(risky_replies & CORNERS, 0);
         assert_eq!(safe_replies & CORNERS, 0);
         assert!(rank_by_mobility(board, moves).eq([safe, risky]));
+
+        let fewer_targets = Square::parse("g3").unwrap();
+        let moves = risky.bit() | fewer_targets.bit();
+        assert_eq!(board.moves() & moves, moves);
+        let replies = board.play(fewer_targets).moves();
+        assert_eq!(
+            replies.count_ones() + CORNER_REPLY_PENALTY * (replies & CORNERS).count_ones(),
+            risky_replies.count_ones()
+                + CORNER_REPLY_PENALTY * (risky_replies & CORNERS).count_ones()
+        );
+        assert!(rank_by_mobility(board, moves).eq([fewer_targets, risky]));
     }
 
     #[test]

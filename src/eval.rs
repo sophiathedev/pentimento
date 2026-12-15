@@ -33,7 +33,7 @@ pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
 }
 
-fn neighbors(bits: u64) -> u64 {
+pub(crate) fn neighbors(bits: u64) -> u64 {
     let horizontal = ((bits & !H_FILE) << 1) | ((bits & !A_FILE) >> 1);
     let row = bits | horizontal;
     horizontal | (row << 8) | (row >> 8)

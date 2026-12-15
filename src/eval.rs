@@ -1,4 +1,9 @@
 use crate::board::Board;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use std::simd::{
+    Simd,
+    num::{SimdInt, SimdUint},
+};
 
 pub mod patterns;
 
@@ -27,20 +32,25 @@ fn exposed_x_squares(empty: u64) -> u64 {
 
 /// Static score from the side to move. `moves` is that side's legal move mask.
 pub fn evaluate(board: Board, moves: u64) -> i32 {
+    evaluate_with_moves(board, moves, board.passed().moves())
+}
+
+#[inline]
+pub(crate) fn evaluate_with_moves(board: Board, moves: u64, opponent_moves: u64) -> i32 {
     let empties = 64 - board.count();
-    handcrafted(board, moves, empties) + patterns::evaluate(board, empties)
+    handcrafted(board, moves, opponent_moves, empties) + patterns::evaluate(board, empties)
 }
 
 /// The static score used as the baseline when fitting the pattern tables.
 pub fn evaluate_handcrafted(board: Board, moves: u64) -> i32 {
-    handcrafted(board, moves, 64 - board.count())
+    handcrafted(board, moves, board.passed().moves(), 64 - board.count())
 }
 
-fn handcrafted(board: Board, moves: u64, empties: u32) -> i32 {
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+fn handcrafted(board: Board, moves: u64, opponent_moves: u64, empties: u32) -> i32 {
     let (player, opponent) = board.bitboards();
     let occupied = player | opponent;
     let empty = !occupied;
-    let opponent_moves = board.passed().moves();
     let mobility = difference(moves, opponent_moves);
     let corner_mobility = difference(moves & CORNERS, opponent_moves & CORNERS);
     let potential = difference(empty & neighbors(opponent), empty & neighbors(player));
@@ -55,6 +65,47 @@ fn handcrafted(board: Board, moves: u64, empties: u32) -> i32 {
         - FRONTIER_WEIGHT * exposed
         - X_SQUARE_WEIGHT * x_squares
         + CORNER_MOBILITY_WEIGHT * corner_mobility
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn handcrafted(board: Board, moves: u64, opponent_moves: u64, empties: u32) -> i32 {
+    let (player, opponent) = board.bitboards();
+    let empty = !(player | opponent);
+    let exposed_x = exposed_x_squares(empty);
+    let frontier = neighbors(empty);
+    let our_features = Simd::from_array([
+        moves,
+        moves & CORNERS,
+        empty & neighbors(opponent),
+        player & CORNERS,
+        player & exposed_x,
+        player & frontier,
+        player,
+        0,
+    ]);
+    let their_features = Simd::from_array([
+        opponent_moves,
+        opponent_moves & CORNERS,
+        empty & neighbors(player),
+        opponent & CORNERS,
+        opponent & exposed_x,
+        opponent & frontier,
+        opponent,
+        0,
+    ]);
+    let weights = Simd::from_array([
+        14,
+        CORNER_MOBILITY_WEIGHT,
+        POTENTIAL_MOBILITY_WEIGHT,
+        90,
+        -X_SQUARE_WEIGHT,
+        -FRONTIER_WEIGHT,
+        if empties <= 16 { 4 } else { 0 },
+        0,
+    ]);
+    let counts =
+        our_features.count_ones().cast::<i32>() - their_features.count_ones().cast::<i32>();
+    (counts * weights).reduce_sum()
 }
 
 #[cfg(test)]

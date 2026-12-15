@@ -169,6 +169,36 @@ impl Board {
             & !(player | opponent)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline]
+    pub(crate) fn moves_both(self) -> (u64, u64) {
+        // Reversed lanes use the same forward shifts for the opposite directions.
+        let player = Lanes::from_array([
+            self.player,
+            self.opponent,
+            self.player.reverse_bits(),
+            self.opponent.reverse_bits(),
+        ]);
+        let opponent = simd_swizzle!(player, [1, 0, 3, 2]);
+        let inner = opponent & Lanes::splat(INNER_FILES);
+        let [own, other, own_back, other_back] = (horizontal_pair(player, opponent)
+            | forward_axis::<8>(player, opponent)
+            | forward_axis::<7>(player, inner)
+            | forward_axis::<9>(player, inner))
+        .to_array();
+        let empty = !(self.player | self.opponent);
+        (
+            (own | own_back.reverse_bits()) & empty,
+            (other | other_back.reverse_bits()) & empty,
+        )
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[inline]
+    pub(crate) fn moves_both(self) -> (u64, u64) {
+        (self.moves(), self.passed().moves())
+    }
+
     #[inline]
     pub fn has_moves(self) -> bool {
         let empty = !(self.player | self.opponent);
@@ -266,6 +296,24 @@ fn axis<const SHIFT: u32>(player: u64, mask: u64) -> u64 {
     left |= (left << (2 * SHIFT)) & left_pairs;
     right |= (right >> (2 * SHIFT)) & right_pairs;
     (left << SHIFT) | (right >> SHIFT)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn horizontal_pair(player: Lanes, opponent: Lanes) -> Lanes {
+    let mask = opponent & Lanes::splat(0x7f7f_7f7f_7f7f_7f7f);
+    mask + ((player << 1) & mask & Lanes::splat(INNER_FILES))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn forward_axis<const SHIFT: u64>(player: Lanes, mask: Lanes) -> Lanes {
+    let mut run = (player << SHIFT) & mask;
+    run |= (run << SHIFT) & mask;
+    let pairs = mask & (mask << SHIFT);
+    run |= (run << (2 * SHIFT)) & pairs;
+    run |= (run << (2 * SHIFT)) & pairs;
+    run << SHIFT
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
@@ -393,6 +441,28 @@ mod tests {
                 transform(b3.bit(), symmetry as u8),
                 Square::parse(expected).unwrap().bit()
             );
+        }
+    }
+}
+#[test]
+fn paired_movegen_matches_both_independent_masks() {
+    let mut seed = 15213u64;
+    for _ in 0..24 {
+        let mut board = Board::start();
+        loop {
+            let moves = board.moves();
+            let replies = board.passed().moves();
+            assert_eq!(board.moves_both(), (moves, replies));
+            if moves == 0 {
+                if replies == 0 {
+                    break;
+                }
+                board = board.passed();
+                continue;
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let index = (seed >> 32) as usize % moves.count_ones() as usize;
+            board = board.play(squares(moves).nth(index).unwrap());
         }
     }
 }

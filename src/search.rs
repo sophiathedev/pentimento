@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::{Action, Board, Color, Square, squares};
-use crate::eval::{CORNERS, difference, evaluate};
+use crate::eval::{CORNERS, difference, evaluate, evaluate_with_moves};
 use crate::perft::Rule;
 use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, TranspositionTable};
 
@@ -337,10 +337,20 @@ impl Search<'_> {
         }
 
         let board = position.board;
-        let moves = board.moves();
+        let (moves, opponent_moves) = if depth == 0 {
+            board.moves_both()
+        } else {
+            (board.moves(), 0)
+        };
         if moves == 0 {
             let passed = board.passed();
-            if self.rule == Rule::Othello && passed.has_moves() {
+            if self.rule == Rule::Othello
+                && (if depth == 0 {
+                    opponent_moves != 0
+                } else {
+                    passed.has_moves()
+                })
+            {
                 // Search depth counts placements, so a forced pass keeps the depth.
                 let score = -self.negamax(position.passed(), depth, ply + 1, -beta, -alpha)?;
                 if pv_node {
@@ -351,7 +361,7 @@ impl Search<'_> {
             return Some(terminal(board));
         }
         if depth == 0 && (!position.quiescence || moves & CORNERS == 0) {
-            return Some(evaluate(board, moves));
+            return Some(evaluate_with_moves(board, moves, opponent_moves));
         }
 
         let mut preferred = entry.map(|hit| hit.best());

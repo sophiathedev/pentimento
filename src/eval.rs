@@ -16,6 +16,19 @@ const POTENTIAL_MOBILITY_WEIGHT: i32 = 4;
 const X_SQUARE_WEIGHT: i32 = 22;
 const CORNER_MOBILITY_WEIGHT: i32 = 28;
 
+pub const BASE_WEIGHTS: [i32; 8] = [
+    14,
+    CORNER_MOBILITY_WEIGHT,
+    POTENTIAL_MOBILITY_WEIGHT,
+    90,
+    -X_SQUARE_WEIGHT,
+    -FRONTIER_WEIGHT,
+    4,
+    0,
+];
+mod phase_weights;
+use phase_weights::PHASE_WEIGHTS;
+
 pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
 }
@@ -38,79 +51,126 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
 #[inline]
 pub(crate) fn evaluate_with_moves(board: Board, moves: u64, opponent_moves: u64) -> i32 {
     let empties = 64 - board.count();
-    handcrafted(board, moves, opponent_moves, empties) + patterns::evaluate(board, empties)
+    let weights = &PHASE_WEIGHTS[patterns::phase(empties)];
+    handcrafted(board, moves, opponent_moves, empties, weights) + patterns::evaluate(board, empties)
 }
 
 /// The static score used as the baseline when fitting the pattern tables.
 pub fn evaluate_handcrafted(board: Board, moves: u64) -> i32 {
-    handcrafted(board, moves, board.passed().moves(), 64 - board.count())
+    handcrafted(
+        board,
+        moves,
+        board.passed().moves(),
+        64 - board.count(),
+        &BASE_WEIGHTS,
+    )
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-fn handcrafted(board: Board, moves: u64, opponent_moves: u64, empties: u32) -> i32 {
-    let (player, opponent) = board.bitboards();
-    let occupied = player | opponent;
-    let empty = !occupied;
-    let mobility = difference(moves, opponent_moves);
-    let corner_mobility = difference(moves & CORNERS, opponent_moves & CORNERS);
-    let potential = difference(empty & neighbors(opponent), empty & neighbors(player));
-    let corners = difference(player & CORNERS, opponent & CORNERS);
-    let exposed_x = exposed_x_squares(empty);
-    let x_squares = difference(player & exposed_x, opponent & exposed_x);
-    let frontier = neighbors(empty);
-    let exposed = difference(player & frontier, opponent & frontier);
-    let discs = difference(player, opponent);
-    let disc_weight = if empties <= 16 { 4 } else { 0 };
-    14 * mobility + POTENTIAL_MOBILITY_WEIGHT * potential + 90 * corners + disc_weight * discs
-        - FRONTIER_WEIGHT * exposed
-        - X_SQUARE_WEIGHT * x_squares
-        + CORNER_MOBILITY_WEIGHT * corner_mobility
+/// Static feature differences and the fixed pattern term, from the side to move.
+pub fn evaluation_terms(board: Board, moves: u64) -> ([i32; 8], i32) {
+    let empties = 64 - board.count();
+    let (ours, theirs) = feature_masks(board, moves, board.passed().moves(), empties);
+    (
+        std::array::from_fn(|i| difference(ours[i], theirs[i])),
+        patterns::evaluate(board, empties),
+    )
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-fn handcrafted(board: Board, moves: u64, opponent_moves: u64, empties: u32) -> i32 {
+#[inline]
+fn feature_masks(
+    board: Board,
+    moves: u64,
+    opponent_moves: u64,
+    empties: u32,
+) -> ([u64; 8], [u64; 8]) {
     let (player, opponent) = board.bitboards();
     let empty = !(player | opponent);
     let exposed_x = exposed_x_squares(empty);
     let frontier = neighbors(empty);
-    let our_features = Simd::from_array([
+    let discs = if empties <= 16 { u64::MAX } else { 0 };
+    let ours = [
         moves,
         moves & CORNERS,
         empty & neighbors(opponent),
         player & CORNERS,
         player & exposed_x,
         player & frontier,
-        player,
+        player & discs,
         0,
-    ]);
-    let their_features = Simd::from_array([
+    ];
+    let theirs = [
         opponent_moves,
         opponent_moves & CORNERS,
         empty & neighbors(player),
         opponent & CORNERS,
         opponent & exposed_x,
         opponent & frontier,
-        opponent,
+        opponent & discs,
         0,
-    ]);
-    let weights = Simd::from_array([
-        14,
-        CORNER_MOBILITY_WEIGHT,
-        POTENTIAL_MOBILITY_WEIGHT,
-        90,
-        -X_SQUARE_WEIGHT,
-        -FRONTIER_WEIGHT,
-        if empties <= 16 { 4 } else { 0 },
-        0,
-    ]);
-    let counts =
-        our_features.count_ones().cast::<i32>() - their_features.count_ones().cast::<i32>();
+    ];
+    (ours, theirs)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+fn handcrafted(
+    board: Board,
+    moves: u64,
+    opponent_moves: u64,
+    empties: u32,
+    weights: &[i32; 8],
+) -> i32 {
+    let (ours, theirs) = feature_masks(board, moves, opponent_moves, empties);
+    (0..8)
+        .map(|i| difference(ours[i], theirs[i]) * weights[i])
+        .sum()
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn handcrafted(
+    board: Board,
+    moves: u64,
+    opponent_moves: u64,
+    empties: u32,
+    weights: &[i32; 8],
+) -> i32 {
+    let weights = Simd::from_array(*weights);
+    let (ours, theirs) = feature_masks(board, moves, opponent_moves, empties);
+    let counts = Simd::from_array(ours).count_ones().cast::<i32>()
+        - Simd::from_array(theirs).count_ones().cast::<i32>();
     (counts * weights).reduce_sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_eval_matches_the_shared_terms() {
+        let mut board = Board::start();
+        for _ in 0..48 {
+            let moves = board.moves();
+            let empties = 64 - board.count();
+            let weights = PHASE_WEIGHTS[patterns::phase(empties)];
+            let (terms, pattern) = evaluation_terms(board, moves);
+            let expected = terms
+                .into_iter()
+                .zip(weights)
+                .map(|(a, b)| a * b)
+                .sum::<i32>();
+            assert_eq!(evaluate(board, moves), expected + pattern);
+            assert_eq!(
+                evaluate(board, moves),
+                -evaluate(board.passed(), board.passed().moves())
+            );
+            if let Some(square) = crate::board::squares(moves).next() {
+                board = board.play(square);
+            } else if board.can_pass() {
+                board = board.passed();
+            } else {
+                break;
+            }
+        }
+    }
 
     #[test]
     fn frontier_adjacency_covers_all_directions_without_wrapping() {

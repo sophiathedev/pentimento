@@ -20,6 +20,8 @@ const SHALLOW_ORDER_CANDIDATES: usize = 3;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
 const ADAPTIVE_LMR_MIN_EMPTIES: u32 = 24;
+const DEEP_LMR_OPENING_MARGIN: i32 = 20;
+const DEEP_LMR_MARGIN: i32 = 32;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
@@ -335,13 +337,7 @@ impl Search<'_> {
         }
     }
 
-    fn horizon(
-        &mut self,
-        position: Position,
-        ply: usize,
-        mut alpha: i32,
-        beta: i32,
-    ) -> Option<i32> {
+    fn horizon(&mut self, position: Position, ply: usize, alpha: i32, beta: i32) -> Option<i32> {
         self.visit()?;
         self.seldepth = self.seldepth.max(ply);
         let pv_node = alpha + 1 < beta;
@@ -360,14 +356,25 @@ impl Search<'_> {
             }
             return Some(terminal(board));
         }
-        let corners = moves & CORNERS;
-        if !position.quiescence || corners == 0 {
+        if !position.quiescence || moves & CORNERS == 0 {
             return Some(evaluate_with_moves(board, moves, opponent_moves));
         }
+        self.search_horizon_moves(position.without_quiescence(), moves, ply, alpha, beta)
+    }
 
+    fn search_horizon_moves(
+        &mut self,
+        position: Position,
+        moves: u64,
+        ply: usize,
+        mut alpha: i32,
+        beta: i32,
+    ) -> Option<i32> {
+        let pv_node = alpha + 1 < beta;
+        let corners = moves & CORNERS;
         let mut score = -INF;
         for square in squares(corners).chain(squares(moves ^ corners)) {
-            let child = position.play(square, false).without_quiescence();
+            let child = position.play(square, false);
             let value = -self.horizon(child, ply + 1, -beta, -alpha)?;
             score = score.max(value);
             if value > alpha {
@@ -436,6 +443,9 @@ impl Search<'_> {
                 return Some(score);
             }
             return Some(terminal(board));
+        }
+        if depth == 1 {
+            return self.search_horizon_moves(position, moves, ply, alpha, beta);
         }
         if !pv_node
             && position.quiescence
@@ -538,20 +548,26 @@ impl Search<'_> {
                 && square.bit() & CORNERS == 0
                 && alpha.abs() < TERMINAL_UNIT
             {
-                // A PV probe must miss alpha by a margin before skipping full depth.
-                let probe_alpha = if pv_node {
-                    alpha - PV_LMR_MARGIN
-                } else {
-                    alpha
-                };
+                let reduction = late_move_reduction(depth, index, adaptive_lmr);
+                let probe_alpha = alpha
+                    - match reduction {
+                        4 if empties >= 40 => DEEP_LMR_OPENING_MARGIN,
+                        4 => DEEP_LMR_MARGIN,
+                        _ if pv_node => PV_LMR_MARGIN,
+                        _ => 0,
+                    };
                 let probe = -self.negamax(
                     child,
-                    depth - 1 - late_move_reduction(depth, index, adaptive_lmr),
+                    depth - 1 - reduction,
                     ply + 1,
                     -probe_alpha - 1,
                     -probe_alpha,
                 )?;
-                if probe <= probe_alpha {
+                // A borderline four-ply reduction needs a deeper probe with the same leaf parity.
+                if probe <= probe_alpha
+                    || (reduction == 4
+                        && -self.negamax(child, depth - 3, ply + 1, -alpha - 1, -alpha)? <= alpha)
+                {
                     skipped_reduced_move = true;
                     continue;
                 }
@@ -577,16 +593,14 @@ impl Search<'_> {
         } else {
             score
         };
-        if depth >= 2 {
-            let bound = if score <= original_alpha {
-                Bound::Upper
-            } else if score >= beta {
-                Bound::Lower
-            } else {
-                Bound::Exact
-            };
-            self.table.store(position, depth, score, best, bound);
-        }
+        let bound = if score <= original_alpha {
+            Bound::Upper
+        } else if score >= beta {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        self.table.store(position, depth, score, best, bound);
         Some(score)
     }
 
@@ -714,8 +728,7 @@ fn late_move_reduction(depth: u8, index: usize, adaptive: bool) -> u8 {
     // The first eligible moves at shallow depth get a more reliable probe.
     match (adaptive, depth, index) {
         (true, 4, 6..=7) | (true, 5, 3..=4) => 1,
-        (true, 12.., 10..) => 4,
-        (true, 8.., 6..) => 3,
+        (true, 8.., 6..) => 4,
         _ => 2,
     }
 }
@@ -966,8 +979,8 @@ mod tests {
             (5, 5, 2),
             (7, 6, 2),
             (8, 5, 2),
-            (8, 6, 3),
-            (11, 10, 3),
+            (8, 6, 4),
+            (11, 10, 4),
             (12, 10, 4),
         ] {
             assert_eq!(late_move_reduction(depth, index, true), reduction);

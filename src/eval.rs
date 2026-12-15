@@ -1,10 +1,4 @@
 use crate::board::Board;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-use std::simd::{
-    Simd,
-    num::{SimdInt, SimdUint},
-};
-
 pub mod patterns;
 
 pub(crate) const CORNERS: u64 = 0x8100_0000_0000_0081;
@@ -40,7 +34,8 @@ pub(crate) fn neighbors(bits: u64) -> u64 {
 }
 
 fn exposed_x_squares(empty: u64) -> u64 {
-    neighbors(empty & CORNERS) & X_SQUARES
+    let corners = empty & CORNERS;
+    ((corners << 9) | (corners << 7) | (corners >> 9) | (corners >> 7)) & X_SQUARES
 }
 
 /// Static score from the side to move. `moves` is that side's legal move mask.
@@ -133,11 +128,31 @@ fn handcrafted(
     empties: u32,
     weights: &[i32; 8],
 ) -> i32 {
-    let weights = Simd::from_array(*weights);
+    use std::arch::aarch64::*;
+
+    #[inline]
+    fn count_differences(ours: &[u64; 2], theirs: &[u64; 2]) -> int32x2_t {
+        // The slices contain both lanes. Each byte difference fits in -8..=8.
+        unsafe {
+            let ours = vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(ours.as_ptr())));
+            let theirs = vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(theirs.as_ptr())));
+            let bytes = vreinterpretq_s8_u8(vsubq_u8(ours, theirs));
+            vmovn_s64(vpaddlq_s32(vpaddlq_s16(vpaddlq_s8(bytes))))
+        }
+    }
+
     let (ours, theirs) = feature_masks(board, moves, opponent_moves, empties);
-    let counts = Simd::from_array(ours).count_ones().cast::<i32>()
-        - Simd::from_array(theirs).count_ones().cast::<i32>();
-    (counts * weights).reduce_sum()
+    let (ours, _) = ours.as_chunks::<2>();
+    let (theirs, _) = theirs.as_chunks::<2>();
+    let counts = |pair| count_differences(&ours[pair], &theirs[pair]);
+    // NEON is enabled and the weight array contains two full vectors.
+    unsafe {
+        let low = vcombine_s32(counts(0), counts(1));
+        let high = vcombine_s32(counts(2), counts(3));
+        let low = vmulq_s32(low, vld1q_s32(weights.as_ptr()));
+        let high = vmulq_s32(high, vld1q_s32(weights[4..].as_ptr()));
+        vaddvq_s32(vaddq_s32(low, high))
+    }
 }
 
 #[cfg(test)]

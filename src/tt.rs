@@ -123,7 +123,6 @@ pub(crate) enum Bound {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
-    key: u64,
     discs: (u64, u64),
     pub score: i32,
     pub depth: u8,
@@ -134,7 +133,6 @@ pub(crate) struct Entry {
 
 impl Entry {
     const EMPTY: Self = Self {
-        key: 0,
         discs: (0, 0),
         score: 0,
         depth: 0,
@@ -146,13 +144,33 @@ impl Entry {
     pub(crate) fn best(self) -> Square {
         Square::from_index(self.square)
     }
-
-    fn matches(self, position: Position) -> bool {
-        self.depth != 0 && self.key == position.key && self.discs == position.board.bitboards()
-    }
 }
 
-type Bucket = [Entry; 4];
+const WAYS: usize = 4;
+
+// A bucket fits in one cache line on Apple Silicon.
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+struct Bucket {
+    keys: [u64; WAYS],
+    entries: [Entry; WAYS],
+}
+
+impl Bucket {
+    const EMPTY: Self = Self {
+        keys: [0; WAYS],
+        entries: [Entry::EMPTY; WAYS],
+    };
+
+    #[inline]
+    fn find(&self, position: Position) -> Option<usize> {
+        (0..WAYS).find(|&slot| {
+            self.keys[slot] == position.key
+                && self.entries[slot].depth != 0
+                && self.entries[slot].discs == position.board.bitboards()
+        })
+    }
+}
 
 #[derive(Default)]
 pub struct TranspositionTable {
@@ -166,7 +184,7 @@ impl TranspositionTable {
         let count = mib.saturating_mul(1024 * 1024) / size_of::<Bucket>();
         let mut buckets = Vec::new();
         buckets.try_reserve_exact(count)?;
-        buckets.resize(count, [Entry::EMPTY; 4]);
+        buckets.resize(count, Bucket::EMPTY);
         Ok(Self {
             buckets,
             ..Self::default()
@@ -175,7 +193,7 @@ impl TranspositionTable {
 
     pub fn hashfull(&self) -> usize {
         (self.occupied as u64 * 1000)
-            .checked_div(self.buckets.len() as u64 * 4)
+            .checked_div(self.buckets.len() as u64 * WAYS as u64)
             .unwrap_or(0) as usize
     }
 
@@ -190,11 +208,8 @@ impl TranspositionTable {
 
     #[inline]
     pub(crate) fn get(&self, position: Position) -> Option<Entry> {
-        self.buckets
-            .get(self.index(position.key))?
-            .iter()
-            .copied()
-            .find(|entry| entry.matches(position))
+        let bucket = self.buckets.get(self.index(position.key))?;
+        Some(bucket.entries[bucket.find(position)?])
     }
 
     pub(crate) fn store(
@@ -210,26 +225,30 @@ impl TranspositionTable {
         let Some(bucket) = self.buckets.get_mut(index) else {
             return;
         };
-        let slot = if let Some(entry) = bucket.iter_mut().find(|entry| entry.matches(position)) {
+        let slot = if let Some(slot) = bucket.find(position) {
+            let entry = &mut bucket.entries[slot];
             if entry.depth > depth {
                 entry.generation = generation;
                 return;
             }
-            entry
-        } else if let Some(entry) = bucket.iter_mut().find(|entry| entry.depth == 0) {
+            slot
+        } else if let Some(slot) = bucket.entries.iter().position(|entry| entry.depth == 0) {
             self.occupied += 1;
-            entry
+            slot
         } else {
             bucket
-                .iter_mut()
-                .min_by_key(|entry| {
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| {
                     i16::from(entry.depth)
                         - 4 * i16::from(generation.wrapping_sub(entry.generation))
                 })
                 .unwrap()
+                .0
         };
-        *slot = Entry {
-            key: position.key,
+        bucket.keys[slot] = position.key;
+        bucket.entries[slot] = Entry {
             discs: position.board.bitboards(),
             score,
             depth,
@@ -275,9 +294,10 @@ mod tests {
     #[test]
     fn table_uses_the_budget_and_replaces_entries_after_it_fills() {
         let large = TranspositionTable::new(3).unwrap();
+        assert_eq!(size_of::<Bucket>(), 128);
         assert_eq!(large.buckets.len() * size_of::<Bucket>(), 3 * 1024 * 1024);
         let mut table = TranspositionTable {
-            buckets: vec![[Entry::EMPTY; 4]],
+            buckets: vec![Bucket::EMPTY],
             ..TranspositionTable::default()
         };
         let root = Position::new(Board::start(), Color::Black, Rule::Othello);
@@ -293,5 +313,28 @@ mod tests {
         table.store(root, 3, 42, best, Bound::Lower);
         assert_eq!(table.get(root).unwrap().score, 42);
         assert_eq!(table.hashfull(), 1000);
+    }
+
+    #[test]
+    fn table_checks_each_payload_when_keys_collide() {
+        let mut table = TranspositionTable::new(1).unwrap();
+        let root = Position {
+            key: 0,
+            ..Position::new(Board::start(), Color::Black, Rule::Othello)
+        };
+        let best = squares(root.board.moves()).next().unwrap();
+        let child = Position {
+            key: 0,
+            ..root.play(best, true)
+        };
+
+        assert!(table.get(root).is_none());
+        table.store(root, 2, 11, best, Bound::Exact);
+        assert!(table.get(child).is_none());
+        table.store(child, 2, 22, best, Bound::Exact);
+        table.store(child, 3, 33, best, Bound::Lower);
+        assert_eq!(table.get(root).unwrap().score, 11);
+        assert_eq!(table.get(child).unwrap().score, 33);
+        assert_eq!(table.occupied, 2);
     }
 }

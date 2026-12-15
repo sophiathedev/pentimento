@@ -1,6 +1,7 @@
 use crate::board::Board;
 
 pub const PHASES: usize = 4;
+pub const MODEL_PHASES: usize = 8;
 pub const STATES: usize = 3usize.pow(8);
 pub const LEGACY_WEIGHTS_PER_PHASE: usize = 2 * STATES;
 pub const CORNER_STATES: usize = 3usize.pow(9);
@@ -8,8 +9,8 @@ pub const WEIGHTS_PER_PHASE: usize = LEGACY_WEIGHTS_PER_PHASE + CORNER_STATES;
 pub const FEATURES: usize = 16;
 // Signed byte tables from fit_patterns 20000 15213 8, ordered by phase, family and ternary ID.
 const LEGACY_WEIGHTS: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
-// Fit on 6,000 XOT openings with seed 35190 and the depth-5 legacy evaluator as teacher.
-const WEIGHTS: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns-v2.bin");
+// Eight buckets fitted from 8,500 XOT openings with seed 35190 and the depth-6 v2 teacher.
+const WEIGHTS: &[u8; MODEL_PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns-phase8.bin");
 
 const TRITS: [u16; 256] = {
     let mut codes = [0; 256];
@@ -68,6 +69,14 @@ pub const fn phase(empties: u32) -> usize {
         PHASES - 1
     } else {
         (empties / 16) as usize
+    }
+}
+
+pub const fn model_phase(empties: u32) -> usize {
+    if empties >= 56 {
+        MODEL_PHASES - 1
+    } else {
+        (empties / 8) as usize
     }
 }
 
@@ -133,7 +142,7 @@ pub fn indices(board: Board) -> [u16; FEATURES] {
 }
 
 pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
-    let phase = phase(empties);
+    let phase = model_phase(empties);
     let weights = &WEIGHTS[phase * WEIGHTS_PER_PHASE..(phase + 1) * WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();
     edge_and_corner_scores::<true>(weights, player, opponent)
@@ -220,7 +229,7 @@ mod tests {
             let mut board = Board::start();
             loop {
                 let empties = 64 - board.count();
-                let offset = phase(empties) * WEIGHTS_PER_PHASE;
+                let offset = model_phase(empties) * WEIGHTS_PER_PHASE;
                 let reference: i32 = indices(board)
                     .into_iter()
                     .map(|index| i32::from(WEIGHTS[offset + usize::from(index)] as i8))
@@ -238,6 +247,14 @@ mod tests {
                 let pick = (random >> 32) as usize % moves.count_ones() as usize;
                 board = board.play(crate::board::squares(moves).nth(pick).unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn model_phases_cover_all_empty_counts_without_changing_coarse_phases() {
+        for empties in 0..=64 {
+            assert_eq!(model_phase(empties), (empties as usize / 8).min(7));
+            assert_eq!(model_phase(empties) / 2, phase(empties));
         }
     }
 

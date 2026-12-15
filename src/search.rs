@@ -1178,7 +1178,7 @@ mod tests {
         .unwrap();
         let position = Position::new(board, Color::White, Rule::Othello);
         search.limits.nodes = None;
-        let beta = -17;
+        let beta = -10;
         assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
     }
 

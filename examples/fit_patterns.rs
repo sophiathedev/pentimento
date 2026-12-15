@@ -3,7 +3,8 @@
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::patterns::{
-    FEATURES, LEGACY_WEIGHTS_PER_PHASE, PHASES, STATES, WEIGHTS_PER_PHASE, indices, phase,
+    FEATURES, LEGACY_WEIGHTS_PER_PHASE, MODEL_PHASES, PHASES, STATES, WEIGHTS_PER_PHASE, indices,
+    model_phase,
 };
 use pentimento::eval::{evaluate, evaluate_handcrafted, evaluation_terms};
 use pentimento::perft::Rule;
@@ -15,10 +16,11 @@ use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const EXACT_EMPTIES: u32 = 10;
+const TEACHER_EXACT_EMPTIES: u32 = 11;
 const DISC_UNIT: i16 = 8;
 const EPOCHS: usize = 12;
 const BLENDS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
-const LEGACY: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("../src/eval/patterns.bin");
+const PRIOR: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("../src/eval/patterns-v2.bin");
 
 struct Rng(u64);
 
@@ -141,7 +143,7 @@ fn play_game(seed: u64, game: usize, map: &[i32]) -> Vec<Sample> {
                 black,
                 Sample {
                     features: indices(board).map(|id| map[usize::from(id)]),
-                    phase: phase(empties),
+                    phase: model_phase(empties),
                     residual: -handcrafted_score(board, moves),
                     target: 0,
                 },
@@ -213,12 +215,15 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box
         .take(games)
         .map(|mut board| {
             let targets = [
-                11,
-                19 + (rng.next() % 12) as u32,
-                34 + (rng.next() % 13) as u32,
+                8,
+                9 + (rng.next() % 4) as u32,
+                17 + (rng.next() % 8) as u32,
+                25 + (rng.next() % 8) as u32,
+                33 + (rng.next() % 8) as u32,
+                41 + (rng.next() % 8) as u32,
                 49 + (rng.next() % 4) as u32,
             ];
-            let mut positions = Vec::with_capacity(PHASES);
+            let mut positions = Vec::with_capacity(targets.len());
             while 64 - board.count() >= targets[0] {
                 let moves = board.moves();
                 if moves.count_ones() >= 2
@@ -252,7 +257,7 @@ fn label_moves(
             let child = board.play(square);
             let empties = 64 - child.count();
             let target = if let Some(solution) =
-                (empties <= EXACT_EMPTIES).then(|| solver::solve(child).unwrap())
+                (empties <= TEACHER_EXACT_EMPTIES).then(|| solver::solve(child).unwrap())
             {
                 i16::from(solution.margin) * DISC_UNIT
             } else {
@@ -280,7 +285,7 @@ fn label_moves(
             };
             Sample {
                 features: indices(child).map(|id| map[usize::from(id)]),
-                phase: phase(empties),
+                phase: model_phase(empties),
                 residual: target - handcrafted_score(child, child.moves()),
                 target,
             }
@@ -289,10 +294,11 @@ fn label_moves(
 }
 
 fn initial_weights(map: &[i32]) -> Vec<Vec<f32>> {
-    LEGACY
-        .as_chunks::<LEGACY_WEIGHTS_PER_PHASE>()
+    PRIOR
+        .as_chunks::<WEIGHTS_PER_PHASE>()
         .0
         .iter()
+        .flat_map(|phase| std::iter::repeat_n(phase, MODEL_PHASES / PHASES))
         .map(|phase| {
             let mut weights = vec![0.0; WEIGHTS_PER_PHASE + 1];
             for (&value, &index) in phase.iter().zip(map) {
@@ -443,7 +449,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let initial = initial_weights(&map);
     let weights = fit(&train, seed, &initial);
-    let mut bytes = Vec::with_capacity(PHASES * WEIGHTS_PER_PHASE);
+    let mut bytes = Vec::with_capacity(MODEL_PHASES * WEIGHTS_PER_PHASE);
     for (phase, weights) in weights.iter().enumerate() {
         let val: Vec<_> = validation.iter().filter(|s| s.phase == phase).collect();
         let test_samples: Vec<_> = test.iter().flatten().filter(|s| s.phase == phase).collect();
@@ -468,13 +474,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|s| f64::from(residual_error(s, &fitted)).powi(2))
             .sum();
-        eprintln!(
-            "phase {phase} blend {blend:.2} test n={} RMSE {:.2} -> {:.2}",
-            test_samples.len(),
-            (base / test_samples.len() as f64).sqrt(),
-            (fitted_loss / test_samples.len() as f64).sqrt()
-        );
-        if teacher.is_some() {
+        if test_samples.is_empty() {
+            eprintln!("phase {phase} blend {blend:.2}, no held-out samples");
+        } else {
+            eprintln!(
+                "phase {phase} blend {blend:.2} test n={} RMSE {:.2} -> {:.2}",
+                test_samples.len(),
+                (base / test_samples.len() as f64).sqrt(),
+                (fitted_loss / test_samples.len() as f64).sqrt()
+            );
+        }
+        if teacher.is_some() && !test_samples.is_empty() {
             let groups: Vec<_> = test
                 .iter()
                 .filter(|group| group.first().is_some_and(|sample| sample.phase == phase))
@@ -496,4 +506,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     std::fs::write(output, bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_model_phases_export_the_original_weights() {
+        let map = feature_map();
+        for (phase, weights) in initial_weights(&map).iter().enumerate() {
+            let offset = phase / 2 * WEIGHTS_PER_PHASE;
+            let prior = &PRIOR[offset..offset + WEIGHTS_PER_PHASE];
+            let quantized = quantize(weights, weights, 0.0);
+            assert!(map.iter().zip(prior).all(|(&feature, &expected)| {
+                (quantized[feature.unsigned_abs() as usize] * feature.signum() as i8) as u8
+                    == expected
+            }));
+        }
+    }
 }

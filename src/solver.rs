@@ -1,16 +1,19 @@
 pub use crate::board::Action;
 use crate::board::{Board, Square, squares};
 use crate::eval::{CORNERS, patterns};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const MAX_EMPTIES: u32 = 18;
 pub const TIMED_MAX_EMPTIES: u32 = MAX_EMPTIES + 1;
+pub const SELECTIVE_MAX_EMPTIES: u32 = TIMED_MAX_EMPTIES + 1;
 const INF: i8 = 65;
 const TABLE_BITS: u32 = 17;
 const MIN_TT_EMPTIES: u32 = 7;
 const MIN_PATTERN_ORDER_EMPTIES: u32 = 11;
 const PATTERN_ORDER_DIVISOR: i32 = 16;
+const SELECTIVE_MIN_EMPTIES: u32 = 12;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Solution {
@@ -31,15 +34,45 @@ pub fn solve_until(board: Board, deadline: Instant, stop: &AtomicBool) -> Option
     if !alive() {
         return None;
     }
+    let solution = solve_with(board, TIMED_MAX_EMPTIES, timed_checks(|| deadline, stop))?;
+    alive().then_some(solution)
+}
+
+/// Seed an exact search with a selective search to terminal. Return only a completed proof.
+pub fn solve_staged_until(board: Board, deadline: Instant, stop: &AtomicBool) -> Option<Solution> {
+    let empties = empty_squares(board);
+    let remaining = empties.count_ones();
+    let now = Instant::now();
+    if remaining > SELECTIVE_MAX_EMPTIES || now >= deadline || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let stage_deadline = Cell::new(now + ((deadline - now) / 4).min(Duration::from_millis(12)));
+    let mut search = Search::new(remaining, timed_checks(|| stage_deadline.get(), stop));
+    if let Some((_, Action::Play(square))) = search.negamax::<true>(board, None, empties, -INF, INF)
+    {
+        search.remember_move(board, square);
+    }
+    stage_deadline.set(deadline);
+    if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (margin, action) = search.negamax::<false>(board, None, empties, -INF, INF)?;
+    (Instant::now() < deadline && !stop.load(Ordering::Relaxed)).then_some(Solution {
+        action,
+        margin,
+        nodes: search.nodes,
+    })
+}
+
+fn timed_checks(deadline: impl Fn() -> Instant, stop: &AtomicBool) -> impl FnMut(u64) -> bool {
     let mut next_check = 0;
-    let solution = solve_with(board, TIMED_MAX_EMPTIES, |nodes| {
+    move |nodes| {
         if nodes < next_check {
             return true;
         }
         next_check = nodes + 256;
-        alive()
-    })?;
-    alive().then_some(solution)
+        !stop.load(Ordering::Relaxed) && Instant::now() < deadline()
+    }
 }
 
 fn solve_with(board: Board, max_empties: u32, alive: impl FnMut(u64) -> bool) -> Option<Solution> {
@@ -48,16 +81,8 @@ fn solve_with(board: Board, max_empties: u32, alive: impl FnMut(u64) -> bool) ->
     if remaining > max_empties {
         return None;
     }
-    let mut search = Search {
-        table: if remaining >= MIN_TT_EMPTIES {
-            vec![None; 1 << (remaining - 1).clamp(10, TABLE_BITS)]
-        } else {
-            Vec::new()
-        },
-        nodes: 0,
-        alive,
-    };
-    let (margin, action) = search.negamax(board, None, empties, -INF, INF)?;
+    let mut search = Search::new(remaining, alive);
+    let (margin, action) = search.negamax::<false>(board, None, empties, -INF, INF)?;
     Some(Solution {
         action,
         margin,
@@ -95,7 +120,36 @@ struct Child {
 }
 
 impl<F: FnMut(u64) -> bool> Search<F> {
-    fn negamax(
+    fn new(remaining: u32, alive: F) -> Self {
+        Self {
+            table: if remaining >= MIN_TT_EMPTIES {
+                vec![None; 1 << (remaining - 1).clamp(10, TABLE_BITS)]
+            } else {
+                Vec::new()
+            },
+            nodes: 0,
+            alive,
+        }
+    }
+
+    fn remember_move(&mut self, board: Board, best: Square) {
+        if self.table.is_empty() {
+            return;
+        }
+        let index = table_slot(board) & (self.table.len() - 1);
+        let slot = &mut self.table[index];
+        if slot.is_none_or(|hit| hit.board != board) {
+            // Negative infinity makes the move usable for ordering without allowing a cutoff.
+            *slot = Some(Entry {
+                board,
+                best,
+                score: -INF,
+                bound: Bound::Lower,
+            });
+        }
+    }
+
+    fn negamax<const SELECTIVE: bool>(
         &mut self,
         board: Board,
         moves: Option<u64>,
@@ -122,7 +176,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 let replies = passed.moves();
                 if replies != 0 {
                     let (margin, _) =
-                        self.negamax(passed, Some(replies), empties, -beta, -alpha)?;
+                        self.negamax::<SELECTIVE>(passed, Some(replies), empties, -beta, -alpha)?;
                     return Some((-margin, Action::Pass));
                 }
             }
@@ -144,20 +198,27 @@ impl<F: FnMut(u64) -> bool> Search<F> {
         }
 
         let original_alpha = alpha;
+        let selective = SELECTIVE && remaining >= SELECTIVE_MIN_EMPTIES;
         let mut best = first;
         let mut score = -INF;
         let mut visit = |square: Square, child: Board, replies| {
             let rest = empties ^ square.bit();
             let value = if remaining >= 6 && score != -INF && alpha + 1 < beta {
                 // A later move only needs a full window if it improves alpha without cutting off.
-                let probe = -self.negamax(child, replies, rest, -alpha - 1, -alpha)?.0;
+                let probe = -self
+                    .negamax::<SELECTIVE>(child, replies, rest, -alpha - 1, -alpha)?
+                    .0;
                 if probe > alpha && probe < beta {
-                    -self.negamax(child, replies, rest, -beta, -alpha)?.0
+                    -self
+                        .negamax::<SELECTIVE>(child, replies, rest, -beta, -alpha)?
+                        .0
                 } else {
                     probe
                 }
             } else {
-                -self.negamax(child, replies, rest, -beta, -alpha)?.0
+                -self
+                    .negamax::<SELECTIVE>(child, replies, rest, -beta, -alpha)?
+                    .0
             };
             if value > score {
                 score = value;
@@ -174,7 +235,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 moves,
                 square: first,
                 order: 0,
-            }; TIMED_MAX_EMPTIES as usize];
+            }; SELECTIVE_MAX_EMPTIES as usize];
             let count = moves.count_ones() as usize;
             let use_patterns = remaining >= MIN_PATTERN_ORDER_EMPTIES && count > 1;
             for (child, square) in children.iter_mut().zip(squares(moves)) {
@@ -203,7 +264,13 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 };
             }
             children[..count].sort_unstable_by_key(|child| child.order);
-            for child in &children[..count] {
+            let width = if remaining == SELECTIVE_MAX_EMPTIES {
+                4
+            } else {
+                2
+            };
+            let visit_count = if selective { count.min(width) } else { count };
+            for child in &children[..visit_count] {
                 if visit(child.square, child.board, Some(child.moves))? {
                     break;
                 }
@@ -218,7 +285,8 @@ impl<F: FnMut(u64) -> bool> Search<F> {
             }
         }
 
-        if let Some(slot) = slot {
+        // Only full-width subtrees provide bounds that the proof can reuse.
+        if !selective && let Some(slot) = slot {
             let bound = if score <= original_alpha {
                 Bound::Upper
             } else if score >= beta {
@@ -493,5 +561,43 @@ mod tests {
         assert_eq!(best.margin, solve(child).unwrap().margin);
         stop.store(true, Ordering::Relaxed);
         assert!(solve_until(board, future, &stop).is_none());
+    }
+
+    #[test]
+    fn staged_solver_rechecks_a_wrong_selective_result() {
+        let board = Board::from_diagram(
+            "--OXXX--XOOOXX-XXOOXOOXXXXXOOXXXXXXXOXOXXOXXXOXX--XXOX--OOOO-X--",
+            Color::Black,
+        )
+        .unwrap();
+        let empties = empty_squares(board);
+        let mut search = Search::new(empties.count_ones(), |_| true);
+        let (guess, action) = search
+            .negamax::<true>(board, None, empties, -INF, INF)
+            .unwrap();
+        let Action::Play(preferred) = action else {
+            panic!("expected a selective move");
+        };
+        assert_eq!(guess, -18);
+        assert!(
+            search
+                .table
+                .iter()
+                .flatten()
+                .all(|entry| { empty_squares(entry.board).count_ones() < SELECTIVE_MIN_EMPTIES })
+        );
+        search.remember_move(board, preferred);
+        let proven = search
+            .negamax::<false>(board, None, empties, -INF, INF)
+            .unwrap();
+        assert_eq!(proven, (-12, Action::Play(Square::parse("b1").unwrap())));
+
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let solution = solve_staged_until(board, deadline, &stop).unwrap();
+        assert_eq!((solution.margin, solution.action), proven);
+        assert!(solve_staged_until(board, Instant::now(), &stop).is_none());
+        stop.store(true, Ordering::Relaxed);
+        assert!(solve_staged_until(board, deadline, &stop).is_none());
     }
 }

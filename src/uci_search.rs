@@ -31,14 +31,17 @@ pub fn plan(args: &[&str], board: Board, side: Color, rule: Rule) -> Result<Job,
 fn timed_solver_budget(board: Board, rule: Rule, limits: &Limits) -> Option<Duration> {
     let empties = 64 - board.count();
     if rule != Rule::Othello
-        || empties != solver::TIMED_MAX_EMPTIES
         || u32::from(limits.depth) < empties
         || limits.nodes.is_some()
         || limits.root_moves.is_some()
     {
         return None;
     }
-    let budget = limits.soft_time? / 2;
+    let budget = match empties {
+        solver::TIMED_MAX_EMPTIES => limits.soft_time? / 2,
+        solver::SELECTIVE_MAX_EMPTIES => limits.soft_time.or(limits.time)? / 4,
+        _ => return None,
+    };
     (budget >= Duration::from_millis(20)).then_some(budget)
 }
 
@@ -271,7 +274,14 @@ impl Control {
         start: Instant,
     ) -> Option<Action> {
         let deadline = start.checked_add(timed_solver_budget(board, rule, limits)?)?;
-        let solution = solver::solve_until(board, deadline, &self.stop)?;
+        let solution = if 64 - board.count() == solver::SELECTIVE_MAX_EMPTIES {
+            self.emit(format_args!(
+                "info string selective endgame, then exact proof"
+            ));
+            solver::solve_staged_until(board, deadline, &self.stop)?
+        } else {
+            solver::solve_until(board, deadline, &self.stop)?
+        };
         Some(self.report_exact(board, solution, start.elapsed()))
     }
 
@@ -449,6 +459,26 @@ mod tests {
             let args = [clock.as_slice(), limits].concat();
             let go = parse(&args, board, Color::White).unwrap();
             assert!(timed_solver_budget(board, Rule::Othello, &go.limits).is_none());
+        }
+    }
+
+    #[test]
+    fn selective_endgame_has_a_bounded_clock_share() {
+        let diagram = format!("{}{}", "X".repeat(44), "-".repeat(20));
+        let board = Board::from_diagram(&diagram, Color::Black).unwrap();
+        for (args, expected) in [
+            (&["btime", "2000", "binc", "80"][..], Some(65)),
+            (&["movetime", "320"], Some(80)),
+            (&["movetime", "79"], None),
+            (&["movetime", "320", "depth", "19"], None),
+            (&["movetime", "320", "nodes", "100"], None),
+            (&["infinite"], None),
+        ] {
+            let go = parse(args, board, Color::Black).unwrap();
+            assert_eq!(
+                timed_solver_budget(board, Rule::Othello, &go.limits),
+                expected.map(Duration::from_millis),
+            );
         }
     }
 }

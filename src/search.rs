@@ -25,6 +25,7 @@ const PV_LMR_MARGIN: i32 = 28;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
+const ETC_MIN_DEPTH: u8 = 7;
 const DEEP_TT_MARGIN: i32 = 16;
 const DEEP_TT_ODD_MARGIN: i32 = 32;
 pub const TERMINAL_UNIT: i32 = 1_000;
@@ -364,6 +365,17 @@ impl Search<'_> {
             return Some(evaluate_with_moves(board, moves, opponent_moves));
         }
 
+        if !pv_node
+            && position.quiescence
+            && depth >= ETC_MIN_DEPTH
+            && moves.count_ones() > 1
+            && let Some(square) = self.etc_move(position, moves, depth - 1, beta)
+        {
+            self.table
+                .store(position, depth, beta, square, Bound::Lower);
+            return Some(beta);
+        }
+
         let mut preferred = entry.map(|hit| hit.best());
         if !pv_node && depth >= PROBCUT_MIN_DEPTH && beta.abs() < TERMINAL_UNIT {
             let empties = 64 - board.count();
@@ -484,6 +496,24 @@ impl Search<'_> {
             self.table.store(position, depth, score, best, bound);
         }
         Some(score)
+    }
+
+    fn etc_move(
+        &self,
+        position: Position,
+        moves: u64,
+        child_depth: u8,
+        beta: i32,
+    ) -> Option<Square> {
+        squares(moves).find(|&square| {
+            let child = position.play(square, true);
+            // The child's upper bound becomes a lower bound for this move after negation.
+            self.table.get(child).is_some_and(|hit| {
+                hit.depth == child_depth
+                    && matches!(hit.bound, Bound::Exact | Bound::Upper)
+                    && hit.score <= -beta
+            })
+        })
     }
 
     fn shallow_preferred(&mut self, position: Position, moves: u64, ply: usize) -> Option<Square> {
@@ -881,6 +911,65 @@ mod tests {
         let hit = table.get(position).unwrap();
         assert_eq!(deeper_tt_cutoff(hit, 5, 15, 16), Some(16));
         assert_eq!(deeper_tt_cutoff(hit, 5, 16, 17), None);
+    }
+
+    #[test]
+    fn etc_uses_only_same_depth_child_upper_bounds_in_a_null_window() {
+        let board = Board::start();
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        let square = squares(board.moves()).last().unwrap();
+        let child = position.play(square, true);
+        let reply = squares(child.board.moves()).next().unwrap();
+        let depth = ETC_MIN_DEPTH;
+        let beta = 10;
+        for (target, child_depth, score, bound, alpha, cuts) in [
+            (child, depth - 1, -beta, Bound::Upper, beta - 1, true),
+            (child, depth - 1, -beta - 1, Bound::Exact, beta - 1, true),
+            (child, depth - 1, -beta + 1, Bound::Upper, beta - 1, false),
+            (child, depth - 1, -beta, Bound::Lower, beta - 1, false),
+            (child, depth - 2, -beta, Bound::Upper, beta - 1, false),
+            (child, depth, -beta, Bound::Upper, beta - 1, false),
+            (child, depth - 1, -beta, Bound::Upper, beta - 2, false),
+            (
+                child.without_quiescence(),
+                depth - 1,
+                -beta,
+                Bound::Upper,
+                beta - 1,
+                false,
+            ),
+        ] {
+            let mut table = TranspositionTable::new(1).unwrap();
+            table.store(target, child_depth, score, reply, bound);
+            let mut search = Search {
+                rule: Rule::Othello,
+                stop: &AtomicBool::new(false),
+                start: Instant::now(),
+                limits: Limits {
+                    depth,
+                    nodes: Some(1),
+                    time: None,
+                    soft_time: None,
+                    root_moves: None,
+                },
+                nodes: 0,
+                seldepth: 0,
+                root_effort: [0; 64],
+                table: &mut table,
+                pv: vec![Vec::new(); MAX_PLY],
+            };
+            assert_eq!(
+                search.negamax(position, depth, 0, alpha, beta),
+                cuts.then_some(beta)
+            );
+            if cuts {
+                let hit = search.table.get(position).unwrap();
+                assert!(matches!(hit.bound, Bound::Lower));
+                assert_eq!((hit.depth, hit.score, hit.best()), (depth, beta, square));
+            } else {
+                assert!(search.table.get(position).is_none());
+            }
+        }
     }
 
     #[test]

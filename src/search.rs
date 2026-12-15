@@ -27,6 +27,9 @@ const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
 const ETC_MIN_DEPTH: u8 = 7;
+const SINGULAR_MIN_DEPTH: u8 = 8;
+const SINGULAR_MAX_PLY: usize = 2;
+const SINGULAR_MARGIN: i32 = 32;
 const DEEP_TT_MARGIN: i32 = 16;
 const DEEP_TT_ODD_MARGIN: i32 = 32;
 pub const TERMINAL_UNIT: i32 = 1_000;
@@ -454,6 +457,28 @@ impl Search<'_> {
         let mut skipped_reduced_move = false;
         let mut best = squares(moves).next().unwrap();
         let empties = 64 - board.count();
+        let singular = if pv_node
+            && position.quiescence
+            && (1..=SINGULAR_MAX_PLY).contains(&ply)
+            && depth >= SINGULAR_MIN_DEPTH
+            && u32::from(depth) + 1 < empties
+            && let Some(hit) = entry
+            && hit.depth.saturating_add(2) >= depth
+            && u32::from(hit.depth) < empties
+            && matches!(hit.bound, Bound::Exact | Bound::Lower)
+            && hit.score.abs() < TERMINAL_UNIT
+            && hit.best().bit() & moves != 0
+            && moves.count_ones() > 1
+        {
+            let verify = (depth / 2).min(6);
+            let verify = verify - ((verify ^ hit.depth) & 1);
+            let threshold = hit.score - SINGULAR_MARGIN - i32::from(depth);
+            let alternatives = moves ^ hit.best().bit();
+            self.alternatives_below(position, alternatives, verify, ply, threshold)?
+                .then_some(hit.best())
+        } else {
+            None
+        };
         let first_reduced =
             first_reduced_move(depth, pv_node, ply).filter(|_| u32::from(depth) < empties);
         let adaptive_lmr = !pv_node && empties >= ADAPTIVE_LMR_MIN_EMPTIES;
@@ -484,7 +509,8 @@ impl Search<'_> {
             let value = if depth == 0 {
                 -self.negamax(child.without_quiescence(), 0, ply + 1, -beta, -alpha)?
             } else {
-                self.search_child(child, depth - 1, ply + 1, alpha, beta, score == -INF)?
+                let child_depth = depth - 1 + u8::from(singular == Some(square));
+                self.search_child(child, child_depth, ply + 1, alpha, beta, score == -INF)?
             };
             if value > score {
                 score = value;
@@ -515,6 +541,26 @@ impl Search<'_> {
             self.table.store(position, depth, score, best, bound);
         }
         Some(score)
+    }
+
+    fn alternatives_below(
+        &mut self,
+        position: Position,
+        alternatives: u64,
+        depth: u8,
+        ply: usize,
+        threshold: i32,
+    ) -> Option<bool> {
+        // Search the children directly so the excluded node never probes or stores its TT bound.
+        let child_depth = depth - 1;
+        for square in ordered(position.board, alternatives, None, depth) {
+            let child = position.play(square, child_depth >= 2);
+            let score = -self.negamax(child, child_depth, ply + 1, -threshold, 1 - threshold)?;
+            if score >= threshold {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     fn etc_move(
@@ -1260,6 +1306,62 @@ mod tests {
             -crate::solver::solve(board.play(square)).unwrap().margin,
             solution.margin
         );
+    }
+
+    #[test]
+    fn singular_probe_excludes_the_tt_move_and_extends_only_after_fail_low() {
+        let board = Board::start();
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        let moves = board.moves();
+        let preferred = squares(moves).next().unwrap();
+        let alternatives = moves ^ preferred.bit();
+        let reply = squares(alternatives).next().unwrap();
+        let verify = 3;
+        let alternative_score = -reference(board.play(reply), verify - 1);
+        let depth = SINGULAR_MIN_DEPTH;
+        let child = position.play(preferred, true);
+
+        for extends in [false, true] {
+            let threshold = alternative_score + i32::from(extends);
+            let hit_score = threshold + SINGULAR_MARGIN + i32::from(depth);
+            let mut table = TranspositionTable::new(1).unwrap();
+            table.store(position, depth - 1, hit_score, preferred, Bound::Lower);
+            let mut search = Search {
+                rule: Rule::Othello,
+                stop: &AtomicBool::new(false),
+                start: Instant::now(),
+                limits: Limits {
+                    depth,
+                    nodes: None,
+                    time: None,
+                    soft_time: None,
+                    root_moves: None,
+                },
+                nodes: 0,
+                seldepth: 0,
+                root_effort: [0; 64],
+                table: &mut table,
+                pv: vec![Vec::new(); MAX_PLY],
+            };
+            assert_eq!(
+                search.alternatives_below(position, alternatives, verify, 1, threshold),
+                Some(extends)
+            );
+            assert_eq!(search.table.get(position).unwrap().score, hit_score);
+            assert!(search.table.get(child).is_none());
+
+            search.limits.nodes = Some(search.nodes);
+            assert_eq!(
+                search.alternatives_below(position, alternatives, verify, 1, threshold),
+                None
+            );
+            search.limits.nodes = None;
+            assert!(search.negamax(position, depth, 1, -INF, INF).is_some());
+            assert_eq!(
+                search.table.get(child).unwrap().depth,
+                depth - 1 + u8::from(extends)
+            );
+        }
     }
 
     #[test]

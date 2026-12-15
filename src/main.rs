@@ -3,12 +3,14 @@ use std::time::Instant;
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::evaluate;
-use pentimento::perft::{Rule, divide};
+use pentimento::perft::{PerftMode, Rule, divide_with_mode};
 use pentimento::solver;
 use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
 
 mod uci_search;
 use uci_search::{Worker, action_text};
+
+const PERFT_USAGE: &str = "info error: expected 'go perft <depth> [mode 1|2] [nocache]'";
 
 struct Uci {
     board: Board,
@@ -97,17 +99,23 @@ impl Uci {
                 Ok((board, side)) => (self.board, self.side) = (board, side),
                 Err(error) => writeln!(out, "info error: {error}")?,
             },
-            ["go", "perft", depth, args @ ..] => {
-                let cached = args.is_empty();
-                if let Ok(depth) = depth.parse::<u32>()
-                    && (cached || args == ["nocache"])
-                {
-                    self.perft(depth, cached, out)?;
-                } else {
-                    writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?;
+            ["go", "perft", args @ ..] => match args {
+                [depth, rest @ ..] if let Ok(depth) = depth.parse::<u32>() => {
+                    let (rest, cached) = rest
+                        .strip_suffix(&["nocache"])
+                        .map_or((rest, true), |r| (r, false));
+                    match rest {
+                        [] => self.perft(depth, cached, PerftMode::ExactPly, out)?,
+                        ["mode", "1" | "2"] if self.rule != Rule::Othello => {
+                            writeln!(out, "info error: perft modes 1 and 2 require Rule=Othello")?;
+                        }
+                        ["mode", "1"] => self.perft(depth, cached, PerftMode::Leaves, out)?,
+                        ["mode", "2"] => self.perft(depth, cached, PerftMode::Placements, out)?,
+                        _ => writeln!(out, "{PERFT_USAGE}")?,
+                    }
                 }
-            }
-            ["go", "perft"] => writeln!(out, "info error: expected 'go perft <depth> [nocache]'")?,
+                _ => writeln!(out, "{PERFT_USAGE}")?,
+            },
             ["go", "solve"] => self.solve(out)?,
             ["go", "moves"] => self.list_moves(out)?,
             ["go", args @ ..] => match uci_search::plan(args, self.board, self.side, self.rule) {
@@ -187,12 +195,18 @@ impl Uci {
         writeln!(out, "bestmove {}", action_text(solution.action))
     }
 
-    fn perft(&self, depth: u32, cached: bool, out: &mut impl Write) -> io::Result<()> {
+    fn perft(
+        &self,
+        depth: u32,
+        cached: bool,
+        mode: PerftMode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         if depth == 0 {
             return writeln!(out, "Nodes searched: 1\nTime: 0.000000000 s");
         }
         let start = Instant::now();
-        let lines = divide(self.board, depth, self.rule, cached);
+        let lines = divide_with_mode(self.board, depth, self.rule, cached, mode);
         let elapsed = start.elapsed().as_secs_f64();
         let mut total = 0;
         if lines.is_empty() {
@@ -201,8 +215,10 @@ impl Uci {
         for (square, nodes) in lines {
             if let Some(square) = square {
                 writeln!(out, "{square}: {nodes}")?;
-            } else {
+            } else if self.board.can_pass() {
                 writeln!(out, "pass: {nodes}")?;
+            } else {
+                writeln!(out, "(game over)")?;
             }
             total += nodes;
         }

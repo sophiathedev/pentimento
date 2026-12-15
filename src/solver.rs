@@ -2,6 +2,7 @@ pub use crate::board::Action;
 use crate::board::{Board, Square, squares};
 use crate::eval::{CORNERS, patterns};
 use std::cell::Cell;
+use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -91,18 +92,44 @@ fn solve_with(board: Board, max_empties: u32, alive: impl FnMut(u64) -> bool) ->
 }
 
 #[derive(Clone, Copy)]
-enum Bound {
-    Exact,
-    Lower,
-    Upper,
-}
-
-#[derive(Clone, Copy)]
 struct Entry {
     board: Board,
-    score: i8,
-    best: Square,
-    bound: Bound,
+    lower: i8,
+    upper: i8,
+    best: NonZeroU8,
+}
+
+impl Entry {
+    fn new(board: Board, best: Square) -> Self {
+        Self {
+            board,
+            lower: -INF,
+            upper: INF,
+            best: Self::encode(best),
+        }
+    }
+
+    fn encode(square: Square) -> NonZeroU8 {
+        NonZeroU8::new(square.index() as u8 + 1).unwrap()
+    }
+
+    fn best(self) -> Square {
+        Square::from_index(self.best.get() - 1)
+    }
+
+    fn merge(&mut self, score: i8, best: Square, alpha: i8, beta: i8) {
+        if score < beta {
+            self.upper = self.upper.min(score);
+        }
+        if score > alpha && score >= self.lower {
+            self.lower = score;
+            self.best = Self::encode(best);
+        } else if self.lower == -INF {
+            // An upper bound can suggest an ordering move until a witness is available.
+            self.best = Self::encode(best);
+        }
+        debug_assert!(self.lower <= self.upper);
+    }
 }
 
 struct Search<F> {
@@ -139,13 +166,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
         let index = table_slot(board) & (self.table.len() - 1);
         let slot = &mut self.table[index];
         if slot.is_none_or(|hit| hit.board != board) {
-            // Negative infinity makes the move usable for ordering without allowing a cutoff.
-            *slot = Some(Entry {
-                board,
-                best,
-                score: -INF,
-                bound: Bound::Lower,
-            });
+            *slot = Some(Entry::new(board, best));
         }
     }
 
@@ -155,7 +176,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
         moves: Option<u64>,
         empties: u64,
         mut alpha: i8,
-        beta: i8,
+        mut beta: i8,
     ) -> Option<(i8, Action)> {
         if !(self.alive)(self.nodes) {
             return None;
@@ -187,18 +208,21 @@ impl<F: FnMut(u64) -> bool> Search<F> {
         let slot =
             (remaining >= MIN_TT_EMPTIES).then(|| table_slot(board) & (self.table.len() - 1));
         let entry = slot.and_then(|slot| self.table[slot].filter(|hit| hit.board == board));
-        if let Some(hit) = entry
-            && match hit.bound {
-                Bound::Exact => true,
-                Bound::Lower => hit.score >= beta,
-                Bound::Upper => hit.score <= alpha,
+        let selective = SELECTIVE && remaining >= SELECTIVE_MIN_EMPTIES;
+        if let Some(hit) = entry {
+            if hit.lower == hit.upper || hit.lower >= beta {
+                return Some((hit.lower, Action::Play(hit.best())));
             }
-        {
-            return Some((hit.score, Action::Play(hit.best)));
+            if hit.upper <= alpha {
+                return Some((hit.upper, Action::Play(hit.best())));
+            }
+            if !selective {
+                alpha = alpha.max(hit.lower);
+                beta = beta.min(hit.upper);
+            }
         }
 
         let original_alpha = alpha;
-        let selective = SELECTIVE && remaining >= SELECTIVE_MIN_EMPTIES;
         let mut best = first;
         let mut score = -INF;
         let mut visit = |square: Square, child: Board, replies| {
@@ -242,7 +266,7 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 let board = board.play(square);
                 let replies = board.moves();
                 let square_bit = square.bit();
-                let order = if entry.is_some_and(|hit| hit.best == square) {
+                let order = if entry.is_some_and(|hit| hit.best() == square) {
                     -1024
                 } else {
                     // The child is from the opponent's viewpoint. Lower scores sort first.
@@ -288,19 +312,12 @@ impl<F: FnMut(u64) -> bool> Search<F> {
 
         // Only full-width subtrees provide bounds that the proof can reuse.
         if !selective && let Some(slot) = slot {
-            let bound = if score <= original_alpha {
-                Bound::Upper
-            } else if score >= beta {
-                Bound::Lower
-            } else {
-                Bound::Exact
-            };
-            self.table[slot] = Some(Entry {
-                board,
-                score,
-                best,
-                bound,
-            });
+            let mut hit = entry.unwrap_or_else(|| Entry::new(board, best));
+            hit.merge(score, best, original_alpha, beta);
+            self.table[slot] = Some(hit);
+            if hit.lower == hit.upper {
+                return Some((hit.lower, Action::Play(hit.best())));
+            }
         }
         Some((score, Action::Play(best)))
     }
@@ -440,6 +457,29 @@ fn odd_quadrants(empties: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::board::Color;
+
+    #[test]
+    fn complementary_bounds_keep_the_lower_bound_move() {
+        let board = Board::start();
+        let mut moves = squares(board.moves());
+        let witness = moves.next().unwrap();
+        let upper_move = moves.next().unwrap();
+        let mut hit = Entry::new(board, upper_move);
+        assert_eq!(
+            std::mem::size_of::<Option<Entry>>(),
+            std::mem::size_of::<Entry>()
+        );
+        hit.merge(12, witness, 11, 12);
+        hit.merge(14, upper_move, 14, 15);
+        assert_eq!((hit.lower, hit.upper, hit.best()), (12, 14, witness));
+        hit.merge(12, upper_move, 12, 13);
+        assert_eq!((hit.lower, hit.upper, hit.best()), (12, 12, witness));
+
+        let mut hit = Entry::new(board, upper_move);
+        hit.merge(-4, upper_move, -4, -3);
+        hit.merge(-4, witness, -5, -4);
+        assert_eq!((hit.lower, hit.upper, hit.best()), (-4, -4, witness));
+    }
 
     #[test]
     fn finds_the_exact_winning_move() {

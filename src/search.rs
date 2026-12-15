@@ -319,7 +319,71 @@ impl Search<'_> {
         Some(-self.negamax(child, depth, ply, -beta, -alpha)?)
     }
 
+    #[inline]
     fn negamax(
+        &mut self,
+        position: Position,
+        depth: u8,
+        ply: usize,
+        alpha: i32,
+        beta: i32,
+    ) -> Option<i32> {
+        if depth == 0 {
+            self.horizon(position, ply, alpha, beta)
+        } else {
+            self.negamax_inner(position, depth, ply, alpha, beta)
+        }
+    }
+
+    fn horizon(
+        &mut self,
+        position: Position,
+        ply: usize,
+        mut alpha: i32,
+        beta: i32,
+    ) -> Option<i32> {
+        self.visit()?;
+        self.seldepth = self.seldepth.max(ply);
+        let pv_node = alpha + 1 < beta;
+        if pv_node {
+            self.pv[ply].clear();
+        }
+        let board = position.board;
+        let (moves, opponent_moves) = board.moves_both();
+        if moves == 0 {
+            if self.rule == Rule::Othello && opponent_moves != 0 {
+                let score = -self.horizon(position.passed(), ply + 1, -beta, -alpha)?;
+                if pv_node {
+                    self.set_pv(ply, Action::Pass);
+                }
+                return Some(score);
+            }
+            return Some(terminal(board));
+        }
+        let corners = moves & CORNERS;
+        if !position.quiescence || corners == 0 {
+            return Some(evaluate_with_moves(board, moves, opponent_moves));
+        }
+
+        let mut score = -INF;
+        for square in squares(corners).chain(squares(moves ^ corners)) {
+            let child = position.play(square, false).without_quiescence();
+            let value = -self.horizon(child, ply + 1, -beta, -alpha)?;
+            score = score.max(value);
+            if value > alpha {
+                if pv_node && value < beta {
+                    self.set_pv(ply, Action::Play(square));
+                }
+                alpha = value;
+                if alpha >= beta {
+                    break;
+                }
+            }
+        }
+        Some(score)
+    }
+
+    fn negamax_inner(
         &mut self,
         position: Position,
         depth: u8,
@@ -360,20 +424,10 @@ impl Search<'_> {
         }
 
         let board = position.board;
-        let (moves, opponent_moves) = if depth == 0 {
-            board.moves_both()
-        } else {
-            (board.moves(), 0)
-        };
+        let moves = board.moves();
         if moves == 0 {
             let passed = board.passed();
-            if self.rule == Rule::Othello
-                && (if depth == 0 {
-                    opponent_moves != 0
-                } else {
-                    passed.has_moves()
-                })
-            {
+            if self.rule == Rule::Othello && passed.has_moves() {
                 // Search depth counts placements, so a forced pass keeps the depth.
                 let score = -self.negamax(position.passed(), depth, ply + 1, -beta, -alpha)?;
                 if pv_node {
@@ -383,10 +437,6 @@ impl Search<'_> {
             }
             return Some(terminal(board));
         }
-        if depth == 0 && (!position.quiescence || moves & CORNERS == 0) {
-            return Some(evaluate_with_moves(board, moves, opponent_moves));
-        }
-
         if !pv_node
             && position.quiescence
             && depth >= ETC_MIN_DEPTH
@@ -506,12 +556,9 @@ impl Search<'_> {
                     continue;
                 }
             }
-            let value = if depth == 0 {
-                -self.negamax(child.without_quiescence(), 0, ply + 1, -beta, -alpha)?
-            } else {
-                let child_depth = depth - 1 + u8::from(singular == Some(square));
-                self.search_child(child, child_depth, ply + 1, alpha, beta, score == -INF)?
-            };
+            let child_depth = depth - 1 + u8::from(singular == Some(square));
+            let value =
+                self.search_child(child, child_depth, ply + 1, alpha, beta, score == -INF)?;
             if value > score {
                 score = value;
                 best = square;

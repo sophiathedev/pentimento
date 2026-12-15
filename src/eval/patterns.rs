@@ -24,6 +24,9 @@ const TRITS: [u16; 256] = {
 const NIBBLE_STATES: u64 = 3u64.pow(4);
 const FIELD_BITS: u32 = 13;
 const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
+const CORNER_SHIFT: u32 = 3 * FIELD_BITS;
+const CORNER_FIELD_BITS: u32 = 15;
+const CORNER_FIELD_MASK: u64 = (1 << CORNER_FIELD_BITS) - 1;
 const ROW_TRITS: [u64; 256] = {
     let mut codes = [0; 256];
     let mut bits = 0;
@@ -31,7 +34,13 @@ const ROW_TRITS: [u64; 256] = {
         let row = TRITS[bits] as u64;
         let left = TRITS[bits & 15] as u64;
         let right = TRITS[(bits as u8).reverse_bits() as usize & 15] as u64;
-        codes[bits] = row | (left << FIELD_BITS) | (right << (2 * FIELD_BITS));
+        let left3 = TRITS[bits & 7] as u64;
+        let right3 = TRITS[(bits as u8).reverse_bits() as usize & 7] as u64;
+        codes[bits] = row
+            | (left << FIELD_BITS)
+            | (right << (2 * FIELD_BITS))
+            | (left3 << CORNER_SHIFT)
+            | (right3 << (CORNER_SHIFT + CORNER_FIELD_BITS));
         bits += 1;
     }
     codes
@@ -127,31 +136,34 @@ pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
     let phase = phase(empties);
     let weights = &WEIGHTS[phase * WEIGHTS_PER_PHASE..(phase + 1) * WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();
-    let corners = &weights[LEGACY_WEIGHTS_PER_PHASE..];
-    edge_and_corner_scores(weights, player, opponent)
-        + corner_indices(player, opponent)
-            .into_iter()
-            .map(|index| i32::from(corners[usize::from(index)] as i8))
-            .sum::<i32>()
+    edge_and_corner_scores::<true>(weights, player, opponent)
 }
 
 pub(crate) fn evaluate_ordering(board: Board, empties: u32) -> i32 {
     let offset = phase(empties) * LEGACY_WEIGHTS_PER_PHASE;
     let weights = &LEGACY_WEIGHTS[offset..offset + LEGACY_WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();
-    edge_and_corner_scores(weights, player, opponent)
+    edge_and_corner_scores::<false>(weights, player, opponent)
 }
 
 #[inline]
-fn edge_and_corner_scores(weights: &[u8], player: u64, opponent: u64) -> i32 {
-    band_score(weights, player as u16, opponent as u16)
-        + band_score(
+fn edge_and_corner_scores<const CORNER3: bool>(weights: &[u8], player: u64, opponent: u64) -> i32 {
+    band_score::<CORNER3>(weights, player as u32, opponent as u32)
+        + band_score::<CORNER3>(
             weights,
-            ((player >> 48) as u16).swap_bytes(),
-            ((opponent >> 48) as u16).swap_bytes(),
+            player.swap_bytes() as u32,
+            opponent.swap_bytes() as u32,
         )
-        + band_score(weights, files::<0, 1>(player), files::<0, 1>(opponent))
-        + band_score(weights, files::<7, 6>(player), files::<7, 6>(opponent))
+        + band_score::<false>(
+            weights,
+            files::<0, 1>(player).into(),
+            files::<0, 1>(opponent).into(),
+        )
+        + band_score::<false>(
+            weights,
+            files::<7, 6>(player).into(),
+            files::<7, 6>(opponent).into(),
+        )
 }
 
 fn files<const OUTER: u32, const INNER: u32>(bits: u64) -> u16 {
@@ -168,8 +180,9 @@ fn row_trits(player: u8, opponent: u8) -> u64 {
 }
 
 #[inline]
-fn band_score(weights: &[u8], player: u16, opponent: u16) -> i32 {
-    if player | opponent == 0 {
+fn band_score<const CORNER3: bool>(weights: &[u8], player: u32, opponent: u32) -> i32 {
+    let mask = if CORNER3 { 0xff_ffff } else { 0xffff };
+    if (player | opponent) & mask == 0 {
         return 0;
     }
     let near = row_trits(player as u8, opponent as u8);
@@ -178,10 +191,21 @@ fn band_score(weights: &[u8], player: u16, opponent: u16) -> i32 {
     let corners = (near >> FIELD_BITS) + NIBBLE_STATES * (far >> FIELD_BITS);
     let edge = (near & FIELD_MASK) as usize;
     let left = (corners & FIELD_MASK) as usize;
-    let right = (corners >> FIELD_BITS) as usize;
-    i32::from(weights[edge] as i8)
+    let right = ((corners >> FIELD_BITS) & FIELD_MASK) as usize;
+    let mut score = i32::from(weights[edge] as i8)
         + i32::from(weights[STATES + left] as i8)
-        + i32::from(weights[STATES + right] as i8)
+        + i32::from(weights[STATES + right] as i8);
+    if CORNER3 {
+        let third = row_trits((player >> 16) as u8, (opponent >> 16) as u8);
+        // Both 3×3 indices fit in separate 15-bit fields after combining the rows.
+        let corners =
+            (near >> CORNER_SHIFT) + 27 * (far >> CORNER_SHIFT) + 729 * (third >> CORNER_SHIFT);
+        let left = (corners & CORNER_FIELD_MASK) as usize;
+        let right = (corners >> CORNER_FIELD_BITS) as usize;
+        score += i32::from(weights[LEGACY_WEIGHTS_PER_PHASE + left] as i8)
+            + i32::from(weights[LEGACY_WEIGHTS_PER_PHASE + right] as i8);
+    }
+    score
 }
 
 #[cfg(test)]

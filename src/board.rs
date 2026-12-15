@@ -260,9 +260,21 @@ impl Board {
     }
 
     pub fn canonical_symmetry(self) -> (Self, u8) {
-        (1..8).fold((self, 0), |best, symmetry| {
-            best.min((self.symmetry(symmetry), symmetry))
-        })
+        let transposed = self.symmetry(4);
+        // Transposing swaps the horizontal and vertical reflections.
+        [
+            (self, 0),
+            (self.symmetry(1), 1),
+            (self.symmetry(2), 2),
+            (self.symmetry(3), 3),
+            (transposed, 4),
+            (transposed.symmetry(2), 5),
+            (transposed.symmetry(1), 6),
+            (transposed.symmetry(3), 7),
+        ]
+        .into_iter()
+        .min()
+        .unwrap()
     }
 
     pub fn canonical(self) -> Self {
@@ -430,7 +442,14 @@ mod tests {
             let symmetric = board.symmetry(symmetry);
             assert_eq!(symmetric.moves(), transform(board.moves(), symmetry));
             assert_eq!(symmetric.canonical(), board.canonical());
+            let direct = (0..8).map(|shape| (symmetric.symmetry(shape), shape)).min();
+            assert_eq!(Some(symmetric.canonical_symmetry()), direct);
         }
+        let start = Board::start();
+        assert_eq!(
+            Some(start.canonical_symmetry()),
+            (0..8).map(|shape| (start.symmetry(shape), shape)).min()
+        );
 
         let b3 = Square::parse("b3").unwrap();
         for (symmetry, expected) in ["b3", "g3", "b6", "g6", "c2", "c7", "f2", "f7"]

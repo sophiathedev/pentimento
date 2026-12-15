@@ -11,6 +11,7 @@ const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
+const ASPIRATION_LATEST_MARGIN: i32 = 40;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
 const CORNER_REPLY_PENALTY: u32 = 2;
 const SHALLOW_ORDER_MIN_DEPTH: u8 = 7;
@@ -115,18 +116,19 @@ pub fn search_with_table(
     let max_depth = search.limits.depth.min((64 - occupied) as u8);
     // XOT starts with eight placements on top of the four initial discs.
     let opening_clock = rule == Rule::Othello && (12..=24).contains(&occupied);
-    let mut previous_score = None;
+    let mut scores = [None; 4];
     let mut stable_iterations = 0;
     for depth in 1..=max_depth {
-        let Some((score, action)) = search.iteration(root, allowed, depth, best, previous_score)
-        else {
+        let window = aspiration_window(depth, scores);
+        let Some((score, action)) = search.iteration(root, allowed, depth, best, window) else {
             break;
         };
         let stable = action == best
-            && previous_score.is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
+            && scores[0].is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
         stable_iterations = if stable { stable_iterations + 1 } else { 0 };
         best = action;
-        previous_score = Some(score);
+        scores.rotate_right(1);
+        scores[0] = Some(score);
         report(Iteration {
             depth,
             seldepth: search.seldepth,
@@ -160,6 +162,29 @@ fn opening_soft_time(budget: Duration, stable_iterations: u8) -> Duration {
         5.. => budget - budget / 8,
         _ => budget,
     }
+}
+
+fn aspiration_window(depth: u8, scores: [Option<i32>; 4]) -> [i32; 2] {
+    let [previous, same_parity, _, older_same_parity] = scores;
+    if depth < ASPIRATION_MIN_DEPTH || previous.is_some_and(|score| score.abs() >= TERMINAL_UNIT) {
+        return [-INF, INF];
+    }
+    let is_heuristic = |score: &i32| score.abs() < TERMINAL_UNIT;
+    let same_parity = same_parity.filter(is_heuristic);
+    let Some(center) = same_parity.or(previous) else {
+        return [-INF, INF];
+    };
+    // The d-2 and d-4 evaluations put the same side to move at a typical leaf.
+    let parity_change = same_parity
+        .zip(older_same_parity.filter(is_heuristic))
+        .map_or(0, |(recent, older)| (recent - older).abs());
+    // Allow space around the latest score when it disagrees with the parity estimate.
+    let latest_change =
+        previous.map_or(0, |score| (score - center).abs() + ASPIRATION_LATEST_MARGIN);
+    let margin = parity_change
+        .max(latest_change)
+        .clamp(ASPIRATION_MARGIN, 2 * ASPIRATION_MARGIN);
+    [center - margin, center + margin]
 }
 
 struct Search<'a> {
@@ -199,17 +224,11 @@ impl Search<'_> {
         moves: u64,
         depth: u8,
         mut preferred: Action,
-        previous_score: Option<i32>,
+        mut window: [i32; 2],
     ) -> Option<(i32, Action)> {
         self.seldepth = 0;
         let mut effort = [0; 64];
-        let mut margin = ASPIRATION_MARGIN;
-        let mut window = match previous_score {
-            Some(score) if depth >= ASPIRATION_MIN_DEPTH && score.abs() < TERMINAL_UNIT => {
-                [score - margin, score + margin]
-            }
-            _ => [-INF, INF],
-        };
+        let mut margin = (window[1] - window[0]) / 2;
 
         loop {
             let [alpha, beta] = window;
@@ -1244,6 +1263,31 @@ mod tests {
     }
 
     #[test]
+    fn aspiration_uses_the_previous_scores_at_matching_parity() {
+        assert_eq!(
+            aspiration_window(5, [Some(-25), Some(40), Some(10), Some(20)]),
+            [-65, 145]
+        );
+        assert_eq!(
+            aspiration_window(6, [Some(25), Some(15), Some(40), Some(-65)]),
+            [-65, 95]
+        );
+        assert_eq!(
+            aspiration_window(7, [Some(30), Some(40), Some(15), Some(-100)]),
+            [-72, 152]
+        );
+        assert_eq!(
+            aspiration_window(5, [Some(10), Some(TERMINAL_UNIT), None, None]),
+            [-46, 66]
+        );
+        assert_eq!(
+            aspiration_window(5, [Some(TERMINAL_UNIT), Some(30), None, None]),
+            [-INF, INF]
+        );
+        assert_eq!(aspiration_window(4, [Some(20); 4]), [-INF, INF]);
+    }
+
+    #[test]
     fn aspiration_retries_both_bounds_and_discards_an_interrupted_retry() {
         let board = Board::start().play(Square::parse("d3").unwrap());
         let position = Position::new(board, Color::White, Rule::Othello);
@@ -1289,7 +1333,7 @@ mod tests {
             let preferred = Action::Play(square);
             assert!(
                 search
-                    .iteration(position, moves, depth, preferred, Some(guess))
+                    .iteration(position, moves, depth, preferred, window)
                     .is_none()
             );
             assert_eq!(Some(search.nodes), search.limits.nodes);
@@ -1297,7 +1341,7 @@ mod tests {
 
             search.limits.nodes = None;
             let (score, action) = search
-                .iteration(position, moves, depth, preferred, Some(guess))
+                .iteration(position, moves, depth, preferred, window)
                 .unwrap();
             assert_eq!(score, expected);
             assert_eq!(search.pv[0].first(), Some(&action));

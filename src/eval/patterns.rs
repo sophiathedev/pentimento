@@ -6,11 +6,14 @@ pub const STATES: usize = 3usize.pow(8);
 pub const LEGACY_WEIGHTS_PER_PHASE: usize = 2 * STATES;
 pub const CORNER_STATES: usize = 3usize.pow(9);
 pub const WEIGHTS_PER_PHASE: usize = LEGACY_WEIGHTS_PER_PHASE + CORNER_STATES;
+pub const EDGE_X_STATES: usize = 9 * STATES;
 pub const FEATURES: usize = 16;
 // Signed byte tables from fit_patterns 20000 15213 8, ordered by phase, family and ternary ID.
 const LEGACY_WEIGHTS: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
 // Eight buckets fitted from 8,500 XOT openings with seed 35190 and the depth-6 v2 teacher.
 const WEIGHTS: &[u8; MODEL_PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns-phase8.bin");
+// Edge + X-square tables fitted on 9,500 XOT openings, seed 43817, depth-7 teacher.
+const EDGE_X_WEIGHTS: &[u8; MODEL_PHASES * EDGE_X_STATES] = include_bytes!("patterns-edge-x.bin");
 
 const TRITS: [u16; 256] = {
     let mut codes = [0; 256];
@@ -28,6 +31,8 @@ const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
 const CORNER_SHIFT: u32 = 3 * FIELD_BITS;
 const CORNER_FIELD_BITS: u32 = 15;
 const CORNER_FIELD_MASK: u64 = (1 << CORNER_FIELD_BITS) - 1;
+const EDGE_X_SHIFT: u32 = CORNER_SHIFT + CORNER_FIELD_BITS + 5;
+const CORNER_ROW_MASK: u64 = (1 << (EDGE_X_SHIFT - CORNER_SHIFT)) - 1;
 const ROW_TRITS: [u64; 256] = {
     let mut codes = [0; 256];
     let mut bits = 0;
@@ -41,7 +46,8 @@ const ROW_TRITS: [u64; 256] = {
             | (left << FIELD_BITS)
             | (right << (2 * FIELD_BITS))
             | (left3 << CORNER_SHIFT)
-            | (right3 << (CORNER_SHIFT + CORNER_FIELD_BITS));
+            | (right3 << (CORNER_SHIFT + CORNER_FIELD_BITS))
+            | ((x_trits(bits as u8) as u64) << EDGE_X_SHIFT);
         bits += 1;
     }
     codes
@@ -101,6 +107,23 @@ fn encode(player: u8, opponent: u8) -> u16 {
     TRITS[usize::from(player)] + 2 * TRITS[usize::from(opponent)]
 }
 
+const fn x_trits(bits: u8) -> u8 {
+    ((bits >> 1) & 1) + 3 * ((bits >> 6) & 1)
+}
+
+/// Four edges, each with the two X-squares in the adjoining row or file.
+pub fn edge_x_indices(board: Board) -> [u16; 4] {
+    let (player, opponent) = board.bitboards();
+    let (player_t, opponent_t) = board.symmetry(4).bitboards();
+    let player = bands(player, player_t);
+    let opponent = bands(opponent, opponent_t);
+    std::array::from_fn(|edge| {
+        let (p, o) = (player[edge], opponent[edge]);
+        9 * encode(p as u8, o as u8)
+            + u16::from(x_trits((p >> 8) as u8) + 2 * x_trits((o >> 8) as u8))
+    })
+}
+
 #[inline(always)]
 fn corner3<const RIGHT: bool>(player: u64, opponent: u64) -> u16 {
     fn pack(bits: u64) -> usize {
@@ -144,32 +167,41 @@ pub fn indices(board: Board) -> [u16; FEATURES] {
 pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
     let phase = model_phase(empties);
     let weights = &WEIGHTS[phase * WEIGHTS_PER_PHASE..(phase + 1) * WEIGHTS_PER_PHASE];
+    let edges = &EDGE_X_WEIGHTS.as_chunks::<EDGE_X_STATES>().0[phase];
     let (player, opponent) = board.bitboards();
-    edge_and_corner_scores::<true>(weights, player, opponent)
+    edge_and_corner_scores::<true>(weights, edges, player, opponent)
 }
 
 pub(crate) fn evaluate_ordering(board: Board, empties: u32) -> i32 {
     let offset = phase(empties) * LEGACY_WEIGHTS_PER_PHASE;
     let weights = &LEGACY_WEIGHTS[offset..offset + LEGACY_WEIGHTS_PER_PHASE];
     let (player, opponent) = board.bitboards();
-    edge_and_corner_scores::<false>(weights, player, opponent)
+    edge_and_corner_scores::<false>(weights, weights, player, opponent)
 }
 
 #[inline]
-fn edge_and_corner_scores<const CORNER3: bool>(weights: &[u8], player: u64, opponent: u64) -> i32 {
-    band_score::<CORNER3>(weights, player as u32, opponent as u32)
-        + band_score::<CORNER3>(
+fn edge_and_corner_scores<const MODEL: bool>(
+    weights: &[u8],
+    edges: &[u8],
+    player: u64,
+    opponent: u64,
+) -> i32 {
+    band_score::<MODEL, MODEL>(weights, edges, player as u32, opponent as u32)
+        + band_score::<MODEL, MODEL>(
             weights,
+            edges,
             player.swap_bytes() as u32,
             opponent.swap_bytes() as u32,
         )
-        + band_score::<false>(
+        + band_score::<false, MODEL>(
             weights,
+            edges,
             files::<0, 1>(player).into(),
             files::<0, 1>(opponent).into(),
         )
-        + band_score::<false>(
+        + band_score::<false, MODEL>(
             weights,
+            edges,
             files::<7, 6>(player).into(),
             files::<7, 6>(opponent).into(),
         )
@@ -189,7 +221,12 @@ fn row_trits(player: u8, opponent: u8) -> u64 {
 }
 
 #[inline]
-fn band_score<const CORNER3: bool>(weights: &[u8], player: u32, opponent: u32) -> i32 {
+fn band_score<const CORNER3: bool, const EDGE_X: bool>(
+    weights: &[u8],
+    edges: &[u8],
+    player: u32,
+    opponent: u32,
+) -> i32 {
     let mask = if CORNER3 { 0xff_ffff } else { 0xffff };
     if (player | opponent) & mask == 0 {
         return 0;
@@ -198,17 +235,21 @@ fn band_score<const CORNER3: bool>(weights: &[u8], player: u32, opponent: u32) -
     let far = row_trits((player >> 8) as u8, (opponent >> 8) as u8);
     // Each 13-bit field can hold an eight-cell ternary code without carrying.
     let corners = (near >> FIELD_BITS) + NIBBLE_STATES * (far >> FIELD_BITS);
-    let edge = (near & FIELD_MASK) as usize;
+    let mut edge = (near & FIELD_MASK) as usize;
+    if EDGE_X {
+        // X-square trits share the row lookup already used by the corner patterns.
+        edge = edge * 9 + (far >> EDGE_X_SHIFT) as usize;
+    }
     let left = (corners & FIELD_MASK) as usize;
     let right = ((corners >> FIELD_BITS) & FIELD_MASK) as usize;
-    let mut score = i32::from(weights[edge] as i8)
+    let mut score = i32::from(edges[edge] as i8)
         + i32::from(weights[STATES + left] as i8)
         + i32::from(weights[STATES + right] as i8);
     if CORNER3 {
         let third = row_trits((player >> 16) as u8, (opponent >> 16) as u8);
         // Both 3×3 indices fit in separate 15-bit fields after combining the rows.
-        let corners =
-            (near >> CORNER_SHIFT) + 27 * (far >> CORNER_SHIFT) + 729 * (third >> CORNER_SHIFT);
+        let corner_trits = |row| (row >> CORNER_SHIFT) & CORNER_ROW_MASK;
+        let corners = corner_trits(near) + 27 * corner_trits(far) + 729 * corner_trits(third);
         let left = (corners & CORNER_FIELD_MASK) as usize;
         let right = (corners >> CORNER_FIELD_BITS) as usize;
         score += i32::from(weights[LEGACY_WEIGHTS_PER_PHASE + left] as i8)
@@ -230,9 +271,11 @@ mod tests {
             loop {
                 let empties = 64 - board.count();
                 let offset = model_phase(empties) * WEIGHTS_PER_PHASE;
-                let reference: i32 = indices(board)
-                    .into_iter()
-                    .map(|index| i32::from(WEIGHTS[offset + usize::from(index)] as i8))
+                let edges = &EDGE_X_WEIGHTS.as_chunks::<EDGE_X_STATES>().0[model_phase(empties)];
+                let reference: i32 = indices(board)[4..]
+                    .iter()
+                    .map(|&index| i32::from(WEIGHTS[offset + usize::from(index)] as i8))
+                    .chain(edge_x_indices(board).map(|id| i32::from(edges[usize::from(id)] as i8)))
                     .sum();
                 assert_eq!(evaluate(board, empties), reference);
                 let moves = board.moves();
@@ -278,6 +321,10 @@ mod tests {
                 .sum::<u16>()
         };
         let ids = indices(board);
+        let edge_x = edge_x_indices(board);
+        for (i, cells) in [[9, 14], [49, 54], [9, 49], [14, 54]].iter().enumerate() {
+            assert_eq!(edge_x[i], 9 * ids[i] + encode_squares(cells));
+        }
         assert_eq!(ids[1], encode_squares(&[56, 57, 58, 59, 60, 61, 62, 63]));
         assert_eq!(
             ids[7],

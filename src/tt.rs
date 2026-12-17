@@ -13,6 +13,11 @@ const TURN: u64 = KEYS[128];
 const REVERSI: u64 = KEYS[129];
 const STATIC_LEAVES: u64 = KEYS[130];
 
+/// Zobrist key used by search for a position under the selected rule.
+pub fn zobrist_key(board: Board, side: Color, rule: Rule) -> u64 {
+    Position::new(board, side, rule).key
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Position {
     pub board: Board,

@@ -5,7 +5,7 @@ use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::evaluate;
 use pentimento::perft::{PerftMode, Rule, divide_with_mode};
 use pentimento::solver;
-use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable};
+use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable, zobrist_key};
 
 mod uci_search;
 use uci_search::{Worker, action_text};
@@ -16,22 +16,26 @@ struct Uci {
     board: Board,
     side: Color,
     rule: Rule,
-    debug: bool,
     worker: Option<Worker>,
     hash_mib: usize,
     table: Option<TranspositionTable>,
 }
 
+impl Default for Uci {
+    fn default() -> Self {
+        Self {
+            board: Board::start(),
+            side: Color::Black,
+            rule: Rule::Othello,
+            worker: None,
+            hash_mib: DEFAULT_HASH_MIB,
+            table: None,
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
-    let mut uci = Uci {
-        board: Board::start(),
-        side: Color::Black,
-        rule: Rule::Othello,
-        debug: false,
-        worker: None,
-        hash_mib: DEFAULT_HASH_MIB,
-        table: None,
-    };
+    let mut uci = Uci::default();
     for line in io::stdin().lock().lines() {
         let line = line?;
         let tokens: Vec<_> = line.split_ascii_whitespace().collect();
@@ -132,14 +136,13 @@ impl Uci {
                 },
                 Err(error) => writeln!(out, "info error: {error}")?,
             },
-            ["debug", "on"] => self.debug = true,
-            ["debug", "off"] => self.debug = false,
+            ["debug", "on" | "off"] => {}
             ["eval"] => writeln!(
                 out,
                 "info string heuristic {:+}",
                 evaluate(self.board, self.board.moves())
             )?,
-            ["d" | "display" | "board"] if self.debug => self.display(out)?,
+            ["d" | "display" | "board"] => self.display(out)?,
             ["stop"] => {
                 if self
                     .worker
@@ -238,28 +241,56 @@ impl Uci {
     fn display(&self, out: &mut impl Write) -> io::Result<()> {
         let diagram = self.board.diagram(self.side);
         let moves = self.board.moves();
-        writeln!(out, "  a b c d e f g h")?;
+        let side = if self.side == Color::Black { 'X' } else { 'O' };
+        let rule = if self.rule == Rule::Othello {
+            "Othello"
+        } else {
+            "Reversi"
+        };
+        let legal = if moves != 0 {
+            squares(moves)
+                .map(|square| square.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if self.rule == Rule::Othello && self.board.can_pass() {
+            "pass".to_owned()
+        } else {
+            "game over".to_owned()
+        };
+        let key = zobrist_key(self.board, self.side, self.rule);
+        let score = evaluate(self.board, moves);
+        let info = [
+            format!("FEN: {diagram} {side}"),
+            format!("Zobrist key: 0x{key:016X}"),
+            format!("Side to move: {:?} ({side})", self.side),
+            format!(
+                "Discs: X {}, O {}",
+                diagram.matches('X').count(),
+                diagram.matches('O').count()
+            ),
+            format!("Empty squares: {}", 64 - self.board.count()),
+            format!("Legal moves: {legal}"),
+            format!("Static eval: {score:+} (side to move)"),
+            format!("Rule: {rule}"),
+        ];
+
+        writeln!(out, "  +-----------------+")?;
         let (rows, _) = diagram.as_bytes().as_chunks::<8>();
-        for (rank, row) in rows.iter().enumerate() {
-            write!(out, "{} ", rank + 1)?;
+        for ((rank, row), info) in rows.iter().enumerate().zip(info) {
+            write!(out, "{} |", rank + 1)?;
             for (file, &cell) in row.iter().enumerate() {
                 let cell = if moves & (1 << (rank * 8 + file)) != 0 {
-                    b'*'
+                    '*'
+                } else if cell == b'-' {
+                    '.'
                 } else {
-                    cell
+                    char::from(cell)
                 };
-                write!(out, "{} ", char::from(cell))?;
+                write!(out, " {cell}")?;
             }
-            writeln!(out)?;
+            writeln!(out, " |  {info}")?;
         }
-        writeln!(
-            out,
-            "{:?} to move  |  X:{} O:{}  |  moves:{}",
-            self.side,
-            diagram.matches('X').count(),
-            diagram.matches('O').count(),
-            moves.count_ones()
-        )
+        writeln!(out, "  +-----------------+\n    A B C D E F G H")
     }
 }
 
@@ -319,15 +350,7 @@ mod tests {
 
     #[test]
     fn invalid_position_preserves_the_previous_board() -> io::Result<()> {
-        let mut uci = Uci {
-            board: Board::start(),
-            side: Color::Black,
-            rule: Rule::Othello,
-            debug: false,
-            worker: None,
-            hash_mib: DEFAULT_HASH_MIB,
-            table: None,
-        };
+        let mut uci = Uci::default();
         let mut out = Vec::new();
         uci.command(&["position", "startpos", "moves", "D3", "c3"], &mut out)?;
         let previous = (uci.board, uci.side);
@@ -341,6 +364,59 @@ mod tests {
         uci.command(&["eval"], &mut out)?;
         let score = evaluate(previous.0, previous.0.moves());
         assert_eq!(out, format!("info string heuristic {score:+}\n").as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn display_shows_the_position_and_respects_the_pass_rule() -> io::Result<()> {
+        let mut uci = Uci::default();
+        let mut out = Vec::new();
+        uci.command(&["position", "startpos", "moves", "d3"], &mut out)?;
+        uci.command(&["d"], &mut out)?;
+        let display = std::str::from_utf8(&out).unwrap();
+        let ranks: Vec<_> = display
+            .lines()
+            .skip(1)
+            .take(8)
+            .map(|line| line.as_bytes()[0])
+            .collect();
+        assert_eq!(ranks, b"12345678");
+        let fen = display
+            .lines()
+            .find_map(|line| line.split_once("FEN: "))
+            .unwrap()
+            .1;
+        let (diagram, side) = fen.split_once(' ').unwrap();
+        assert_eq!(
+            position(&["fen", diagram, side], Rule::Othello).unwrap(),
+            (uci.board, uci.side)
+        );
+        assert!(display.contains("Side to move: White (O)"));
+        assert!(display.contains("Discs: X 4, O 1"));
+        assert!(display.contains("3 | . . * X * . . . |"));
+        assert!(display.contains("Legal moves: c3 e3 c5"));
+        assert!(display.contains(&format!(
+            "Zobrist key: 0x{:016X}",
+            zobrist_key(uci.board, uci.side, uci.rule)
+        )));
+
+        let diagram = format!("XO{}", "-".repeat(62));
+        out.clear();
+        uci.command(&["position", "fen", &diagram, "O"], &mut out)?;
+        uci.command(&["display"], &mut out)?;
+        assert!(
+            std::str::from_utf8(&out)
+                .unwrap()
+                .contains("Legal moves: pass")
+        );
+        out.clear();
+        uci.command(&["setoption", "name", "Rule", "value", "Reversi"], &mut out)?;
+        uci.command(&["d"], &mut out)?;
+        assert!(
+            std::str::from_utf8(&out)
+                .unwrap()
+                .contains("Legal moves: game over")
+        );
         Ok(())
     }
 }

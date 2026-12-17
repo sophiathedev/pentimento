@@ -1185,14 +1185,20 @@ mod tests {
         assert_eq!(search.table.get(probe_position).unwrap().depth, 4);
 
         let board = Board::from_diagram(
-            "----------O--X----XXXXOO---XXX-----XXOXX----OO-----O------------",
-            Color::White,
+            "------------O-------O------OOX-----OXOX----X--O---X-------------",
+            Color::Black,
         )
         .unwrap();
-        let position = Position::new(board, Color::White, Rule::Othello);
+        let position = Position::new(board, Color::Black, Rule::Othello);
         search.limits.nodes = None;
-        let beta = -10;
+        let beta = -3;
         assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
+        let verification = search.table.get(position.without_quiescence()).unwrap();
+        assert_eq!(verification.depth, 4);
+        assert!(matches!(verification.bound, Bound::Exact | Bound::Lower));
+        assert!(
+            verification.score >= beta + probcut_verification_margin(64 - board.count(), depth)
+        );
     }
 
     #[test]

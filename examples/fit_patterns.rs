@@ -1,10 +1,10 @@
 //! Fit static pattern residuals from self-play or per-move XOT search labels.
-//! cargo run --release --example fit_patterns -- [--edge-x] GAMES SEED THREADS OUTPUT [XOT DEPTH]
+//! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5] GAMES SEED THREADS OUTPUT [XOT DEPTH]
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::patterns::{
-    EDGE_X_STATES, FEATURES, LEGACY_WEIGHTS_PER_PHASE, MODEL_PHASES, PHASES, STATES,
-    WEIGHTS_PER_PHASE, edge_x_indices, indices, model_phase,
+    CORNER_2X5_STATES, EDGE_X_STATES, FEATURES, LEGACY_WEIGHTS_PER_PHASE, MODEL_PHASES, PHASES,
+    STATES, WEIGHTS_PER_PHASE, corner_2x5_indices, edge_x_indices, indices, model_phase,
 };
 use pentimento::eval::{evaluate, evaluate_handcrafted, evaluation_terms};
 use pentimento::perft::Rule;
@@ -23,6 +23,15 @@ const BLENDS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 const PRIOR: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("../src/eval/patterns-v2.bin");
 const PHASE8: &[u8; MODEL_PHASES * WEIGHTS_PER_PHASE] =
     include_bytes!("../src/eval/patterns-phase8.bin");
+const EDGE_X: &[u8; MODEL_PHASES * EDGE_X_STATES] =
+    include_bytes!("../src/eval/patterns-edge-x.bin");
+
+#[derive(Clone, Copy)]
+enum Family {
+    Original,
+    EdgeX,
+    Corner2x5,
+}
 
 struct Rng(u64);
 
@@ -45,7 +54,7 @@ struct Sample {
 }
 
 // A signed index ties color swaps and, for edges, ties reversals in the same table.
-fn feature_map(edge_x: bool) -> Vec<i32> {
+fn feature_map(family: Family) -> Vec<i32> {
     fn transform(mut id: usize, cells: usize) -> (usize, usize) {
         let mut swapped = 0;
         let mut symmetric = 0;
@@ -71,7 +80,7 @@ fn feature_map(edge_x: bool) -> Vec<i32> {
         }
     }
 
-    if edge_x {
+    if matches!(family, Family::EdgeX) {
         return (0..EDGE_X_STATES)
             .map(|index| {
                 let (edge, x) = (index / 9, index % 9);
@@ -82,6 +91,11 @@ fn feature_map(edge_x: bool) -> Vec<i32> {
                     .min(9 * transform(reversed_edge, 8).0 + transform(reversed_x, 2).0);
                 signed_id(0, own, other)
             })
+            .collect();
+    }
+    if matches!(family, Family::Corner2x5) {
+        return (0..CORNER_2X5_STATES)
+            .map(|id| signed_id(0, id, transform(id, 10).0))
             .collect();
     }
 
@@ -152,22 +166,33 @@ fn handcrafted_score(board: Board, moves: u64) -> i16 {
     (evaluate(board, moves) - pattern) as i16
 }
 
-fn sample(board: Board, moves: u64, target: i16, map: &[i32]) -> Sample {
+fn sample(board: Board, moves: u64, target: i16, family: Family, map: &[i32]) -> Sample {
     let phase = model_phase(64 - board.count());
     let mut residual = target - handcrafted_score(board, moves);
     let mut features = [0; FEATURES];
-    if map.len() == EDGE_X_STATES {
-        let weights = &PHASE8[phase * WEIGHTS_PER_PHASE..][..WEIGHTS_PER_PHASE];
-        // Keep the two existing corner families fixed while learning the new edge table.
-        residual -= indices(board)[4..]
-            .iter()
-            .map(|&id| i16::from(weights[usize::from(id)] as i8))
-            .sum::<i16>();
-        for (out, id) in features.iter_mut().zip(edge_x_indices(board)) {
-            *out = map[usize::from(id)];
+    let weights = &PHASE8.as_chunks::<WEIGHTS_PER_PHASE>().0[phase];
+    match family {
+        Family::Original => features = indices(board).map(|id| map[usize::from(id)]),
+        Family::EdgeX => {
+            residual -= indices(board)[4..]
+                .iter()
+                .map(|&id| i16::from(weights[usize::from(id)] as i8))
+                .sum::<i16>();
+            for (out, id) in features.iter_mut().zip(edge_x_indices(board)) {
+                *out = map[usize::from(id)];
+            }
         }
-    } else {
-        features = indices(board).map(|id| map[usize::from(id)]);
+        Family::Corner2x5 => {
+            let edges = &EDGE_X.as_chunks::<EDGE_X_STATES>().0[phase];
+            residual -= indices(board)[12..]
+                .iter()
+                .map(|&id| i16::from(weights[usize::from(id)] as i8))
+                .chain(edge_x_indices(board).map(|id| i16::from(edges[usize::from(id)] as i8)))
+                .sum::<i16>();
+            for (out, id) in features.iter_mut().zip(corner_2x5_indices(board)) {
+                *out = map[usize::from(id)];
+            }
+        }
     }
     Sample {
         features,
@@ -177,7 +202,7 @@ fn sample(board: Board, moves: u64, target: i16, map: &[i32]) -> Sample {
     }
 }
 
-fn play_game(seed: u64, game: usize, map: &[i32]) -> Vec<Sample> {
+fn play_game(seed: u64, game: usize, family: Family, map: &[i32]) -> Vec<Sample> {
     let mut rng = Rng(seed ^ (game as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
     let (mut board, mut black) = (Board::start(), true);
     let mut samples = Vec::with_capacity(52);
@@ -185,7 +210,7 @@ fn play_game(seed: u64, game: usize, map: &[i32]) -> Vec<Sample> {
         let moves = board.moves();
         let empties = 64 - board.count();
         if (moves != 0 && board.count() >= 8) || empties <= EXACT_EMPTIES {
-            samples.push((black, sample(board, moves, 0, map)));
+            samples.push((black, sample(board, moves, 0, family, map)));
         }
         if empties <= EXACT_EMPTIES || (moves == 0 && !board.can_pass()) {
             let margin = i16::from(solver::solve(board).map_or_else(
@@ -286,6 +311,7 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box
 fn label_moves(
     board: Board,
     depth: u8,
+    family: Family,
     map: &[i32],
     table: &mut TranspositionTable,
 ) -> Vec<Sample> {
@@ -321,23 +347,23 @@ fn label_moves(
                     score as i16
                 }
             };
-            sample(child, child.moves(), target, map)
+            sample(child, child.moves(), target, family, map)
         })
         .collect()
 }
 
-fn initial_weights(map: &[i32]) -> Vec<Vec<f32>> {
-    let edge_x = map.len() == EDGE_X_STATES;
+fn initial_weights(family: Family, map: &[i32]) -> Vec<Vec<f32>> {
     (0..MODEL_PHASES)
         .map(|phase| {
-            let prior = if edge_x {
-                &PHASE8[phase * WEIGHTS_PER_PHASE..]
-            } else {
-                &PRIOR[phase / (MODEL_PHASES / PHASES) * WEIGHTS_PER_PHASE..]
-            };
+            let coarse = &PRIOR.as_chunks::<WEIGHTS_PER_PHASE>().0[phase / (MODEL_PHASES / PHASES)];
+            let prior = &PHASE8.as_chunks::<WEIGHTS_PER_PHASE>().0[phase];
             let mut weights = vec![0.0; map.len() + 1];
             for (id, &index) in map.iter().enumerate() {
-                let value = prior[if edge_x { id / 9 } else { id }];
+                let value = match family {
+                    Family::Original => coarse[id],
+                    Family::EdgeX => prior[id / 9],
+                    Family::Corner2x5 => prior[STATES + id % STATES],
+                };
                 weights[index.unsigned_abs() as usize] =
                     f32::from(value as i8) * index.signum() as f32;
             }
@@ -414,9 +440,16 @@ fn ranking(groups: &[&[Sample]], weights: &[i8]) -> (usize, i64) {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let edge_x = args.first().is_some_and(|arg| arg == "--edge-x");
-    let [games, seed, threads, output, options @ ..] = &args[usize::from(edge_x)..] else {
-        return Err("usage: fit_patterns [--edge-x] GAMES SEED THREADS OUTPUT [XOT DEPTH]".into());
+    let (family, args) = match args.first().map(String::as_str) {
+        Some("--edge-x") => (Family::EdgeX, &args[1..]),
+        Some("--corner-2x5") => (Family::Corner2x5, &args[1..]),
+        _ => (Family::Original, args.as_slice()),
+    };
+    let [games, seed, threads, output, options @ ..] = args else {
+        return Err(
+            "usage: fit_patterns [--edge-x | --corner-2x5] GAMES SEED THREADS OUTPUT [XOT DEPTH]"
+                .into(),
+        );
     };
     let (games, seed, threads): (usize, u64, usize) =
         (games.parse()?, seed.parse()?, threads.parse()?);
@@ -434,7 +467,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err("expected XOT and DEPTH together".into()),
     };
-    let map = feature_map(edge_x);
+    let map = feature_map(family);
     let done = AtomicUsize::new(0);
     let (train, validation, test) = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads.min(games))
@@ -448,10 +481,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                             let depth = *depth + u8::from(game % 10 == 1);
                             positions[game]
                                 .iter()
-                                .map(|&board| label_moves(board, depth, map, &mut table))
+                                .map(|&board| label_moves(board, depth, family, map, &mut table))
                                 .collect()
                         } else {
-                            vec![play_game(seed, game, map)]
+                            vec![play_game(seed, game, family, map)]
                         };
                         games_in_worker.push((game, groups));
                         let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -484,7 +517,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         validation.len(),
         test.iter().map(Vec::len).sum::<usize>()
     );
-    let initial = initial_weights(&map);
+    let initial = initial_weights(family, &map);
     let weights = fit(&train, seed, &initial);
     let mut bytes = Vec::with_capacity(MODEL_PHASES * map.len());
     for (phase, weights) in weights.iter().enumerate() {
@@ -551,8 +584,8 @@ mod tests {
 
     #[test]
     fn untouched_model_phases_export_the_original_weights() {
-        let map = feature_map(false);
-        for (phase, weights) in initial_weights(&map).iter().enumerate() {
+        let map = feature_map(Family::Original);
+        for (phase, weights) in initial_weights(Family::Original, &map).iter().enumerate() {
             let offset = phase / 2 * WEIGHTS_PER_PHASE;
             let prior = &PRIOR[offset..offset + WEIGHTS_PER_PHASE];
             let quantized = quantize(weights, weights, 0.0);
@@ -565,12 +598,24 @@ mod tests {
 
     #[test]
     fn edge_x_prior_reproduces_the_original_edge_for_every_x_configuration() {
-        let map = feature_map(true);
-        for (phase, weights) in initial_weights(&map).iter().enumerate() {
+        let map = feature_map(Family::EdgeX);
+        for (phase, weights) in initial_weights(Family::EdgeX, &map).iter().enumerate() {
             let quantized = quantize(weights, weights, 0.0);
             for (id, &feature) in map.iter().enumerate() {
                 let score = quantized[feature.unsigned_abs() as usize] * feature.signum() as i8;
                 assert_eq!(score, PHASE8[phase * WEIGHTS_PER_PHASE + id / 9] as i8);
+            }
+        }
+    }
+
+    #[test]
+    fn corner_2x5_prior_matches_the_2x4_table_for_all_extra_columns() {
+        let map = feature_map(Family::Corner2x5);
+        for (phase, weights) in initial_weights(Family::Corner2x5, &map).iter().enumerate() {
+            let prior = &PHASE8.as_chunks::<WEIGHTS_PER_PHASE>().0[phase];
+            for (id, &feature) in map.iter().enumerate() {
+                let score = weights[feature.unsigned_abs() as usize] * feature.signum() as f32;
+                assert_eq!(score, f32::from(prior[STATES + id % STATES] as i8));
             }
         }
     }

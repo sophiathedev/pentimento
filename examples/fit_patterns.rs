@@ -1,10 +1,11 @@
 //! Fit static pattern residuals from self-play or per-move XOT search labels.
-//! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5] GAMES SEED THREADS OUTPUT [XOT DEPTH]
+//! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5 | --inner-line] GAMES SEED THREADS OUTPUT [XOT DEPTH]
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::patterns::{
     CORNER_2X5_STATES, EDGE_X_STATES, FEATURES, LEGACY_WEIGHTS_PER_PHASE, MODEL_PHASES, PHASES,
-    STATES, WEIGHTS_PER_PHASE, corner_2x5_indices, edge_x_indices, indices, model_phase,
+    STATES, WEIGHTS_PER_PHASE, corner_2x5_indices, edge_x_indices, indices, inner_line_indices,
+    model_phase,
 };
 use pentimento::eval::{evaluate, evaluate_handcrafted, evaluation_terms};
 use pentimento::perft::Rule;
@@ -25,12 +26,15 @@ const PHASE8: &[u8; MODEL_PHASES * WEIGHTS_PER_PHASE] =
     include_bytes!("../src/eval/patterns-phase8.bin");
 const EDGE_X: &[u8; MODEL_PHASES * EDGE_X_STATES] =
     include_bytes!("../src/eval/patterns-edge-x.bin");
+const INNER_LINE: &[u8; MODEL_PHASES * STATES] =
+    include_bytes!("../src/eval/patterns-inner-line.bin");
 
 #[derive(Clone, Copy)]
 enum Family {
     Original,
     EdgeX,
     Corner2x5,
+    InnerLine,
 }
 
 struct Rng(u64);
@@ -99,7 +103,12 @@ fn feature_map(family: Family) -> Vec<i32> {
             .collect();
     }
 
-    (0..WEIGHTS_PER_PHASE)
+    let states = if matches!(family, Family::InnerLine) {
+        STATES
+    } else {
+        WEIGHTS_PER_PHASE
+    };
+    (0..states)
         .map(|index| {
             let offset = if index >= LEGACY_WEIGHTS_PER_PHASE {
                 LEGACY_WEIGHTS_PER_PHASE
@@ -168,7 +177,11 @@ fn handcrafted_score(board: Board, moves: u64) -> i16 {
 
 fn sample(board: Board, moves: u64, target: i16, family: Family, map: &[i32]) -> Sample {
     let phase = model_phase(64 - board.count());
-    let mut residual = target - handcrafted_score(board, moves);
+    let fixed = match family {
+        Family::InnerLine => evaluate(board, moves) as i16,
+        _ => handcrafted_score(board, moves),
+    };
+    let mut residual = target - fixed;
     let mut features = [0; FEATURES];
     let weights = &PHASE8.as_chunks::<WEIGHTS_PER_PHASE>().0[phase];
     match family {
@@ -191,6 +204,14 @@ fn sample(board: Board, moves: u64, target: i16, family: Family, map: &[i32]) ->
                 .sum::<i16>();
             for (out, id) in features.iter_mut().zip(corner_2x5_indices(board)) {
                 *out = map[usize::from(id)];
+            }
+        }
+        Family::InnerLine => {
+            let lines = &INNER_LINE.as_chunks::<STATES>().0[phase];
+            for (out, id) in features.iter_mut().zip(inner_line_indices(board)) {
+                let id = usize::from(id);
+                residual += i16::from(lines[id] as i8);
+                *out = map[id];
             }
         }
     }
@@ -363,6 +384,7 @@ fn initial_weights(family: Family, map: &[i32]) -> Vec<Vec<f32>> {
                     Family::Original => coarse[id],
                     Family::EdgeX => prior[id / 9],
                     Family::Corner2x5 => prior[STATES + id % STATES],
+                    Family::InnerLine => 0,
                 };
                 weights[index.unsigned_abs() as usize] =
                     f32::from(value as i8) * index.signum() as f32;
@@ -443,11 +465,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (family, args) = match args.first().map(String::as_str) {
         Some("--edge-x") => (Family::EdgeX, &args[1..]),
         Some("--corner-2x5") => (Family::Corner2x5, &args[1..]),
+        Some("--inner-line") => (Family::InnerLine, &args[1..]),
         _ => (Family::Original, args.as_slice()),
     };
     let [games, seed, threads, output, options @ ..] = args else {
         return Err(
-            "usage: fit_patterns [--edge-x | --corner-2x5] GAMES SEED THREADS OUTPUT [XOT DEPTH]"
+            "usage: fit_patterns [--edge-x | --corner-2x5 | --inner-line] GAMES SEED THREADS OUTPUT [XOT DEPTH]"
                 .into(),
         );
     };

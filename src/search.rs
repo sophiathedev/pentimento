@@ -1185,20 +1185,30 @@ mod tests {
         assert_eq!(search.table.get(probe_position).unwrap().depth, 4);
 
         let board = Board::from_diagram(
-            "------------O-------O------OOX-----OXOX----X--O---X-------------",
+            "--------------------XO-----OX------OXX-----OOO-----X-O----------",
             Color::Black,
         )
         .unwrap();
         let position = Position::new(board, Color::Black, Rule::Othello);
+        let probe_position = position.without_quiescence();
         search.limits.nodes = None;
-        let beta = -3;
+        let empties = 64 - board.count();
+        let margin = probcut_margin(empties, depth);
+        let verify_margin = probcut_verification_margin(empties, depth);
+        let shallow = search.negamax(probe_position, 2, 0, -INF, INF).unwrap();
+        let beta = (evaluate(board, board.moves()) - margin / 2).min(shallow - verify_margin);
+        let best = search.table.get(probe_position).unwrap().best();
+        search
+            .table
+            .store(probe_position, 4, beta + verify_margin, best, Bound::Lower);
+        let first = search
+            .negamax(probe_position, 2, 0, beta + margin - 1, beta + margin)
+            .unwrap();
+        assert!((beta + verify_margin..beta + margin).contains(&first));
         assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
-        let verification = search.table.get(position.without_quiescence()).unwrap();
-        assert_eq!(verification.depth, 4);
-        assert!(matches!(verification.bound, Bound::Exact | Bound::Lower));
-        assert!(
-            verification.score >= beta + probcut_verification_margin(64 - board.count(), depth)
-        );
+        let deep = search.table.get(position).unwrap();
+        assert_eq!(deep.depth, depth);
+        assert!(matches!(deep.bound, Bound::Upper));
     }
 
     #[test]

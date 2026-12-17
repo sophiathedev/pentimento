@@ -43,7 +43,7 @@ pub fn evaluate(board: Board, moves: u64) -> i32 {
     evaluate_with_moves(board, moves, board.passed().moves())
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn evaluate_with_moves(board: Board, moves: u64, opponent_moves: u64) -> i32 {
     let empties = 64 - board.count();
     let weights = &PHASE_WEIGHTS[patterns::phase(empties)];

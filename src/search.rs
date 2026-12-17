@@ -19,6 +19,8 @@ const SHALLOW_ORDER_MIN_MOVES: u32 = 7;
 const SHALLOW_ORDER_CANDIDATES: usize = 3;
 const LMR_MIN_DEPTH: u8 = 4;
 const LMR_FIRST_MOVE: usize = 3;
+const CONTINUATION_LIMIT: i32 = 1_024;
+const CONTINUATION_MIN_SCORE: i16 = 24;
 const ADAPTIVE_LMR_MIN_EMPTIES: u32 = 24;
 const DEEP_LMR_OPENING_MARGIN: i32 = 20;
 const DEEP_LMR_MARGIN: i32 = 32;
@@ -114,6 +116,7 @@ pub fn search_with_table(
         nodes: 0,
         seldepth: 0,
         root_effort: [0; 64],
+        continuation: ContinuationHistory::new(),
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
@@ -200,8 +203,42 @@ struct Search<'a> {
     nodes: u64,
     seldepth: usize,
     root_effort: [u64; 64],
+    continuation: ContinuationHistory,
     table: &'a mut TranspositionTable,
     pv: Vec<Vec<Action>>,
+}
+
+struct ContinuationHistory {
+    scores: [[i16; 64]; 64],
+    replies: [u64; 64],
+}
+
+impl ContinuationHistory {
+    const fn new() -> Self {
+        Self {
+            scores: [[0; 64]; 64],
+            replies: [0; 64],
+        }
+    }
+
+    fn record_cutoff(&mut self, previous: usize, reply: Square, depth: u8, tried: u64) {
+        let bonus = i32::from(depth).pow(2).min(CONTINUATION_LIMIT / 4);
+        self.update_reply(previous, reply, bonus);
+        for earlier in squares(tried) {
+            self.update_reply(previous, earlier, -bonus / 2);
+        }
+    }
+
+    fn update_reply(&mut self, previous: usize, reply: Square, bonus: i32) {
+        let score = i32::from(self.scores[previous][reply.index()]);
+        let updated = (score + bonus - score * bonus.abs() / CONTINUATION_LIMIT) as i16;
+        self.scores[previous][reply.index()] = updated;
+        if updated >= CONTINUATION_MIN_SCORE {
+            self.replies[previous] |= reply.bit();
+        } else {
+            self.replies[previous] &= !reply.bit();
+        }
+    }
 }
 
 impl Search<'_> {
@@ -541,8 +578,19 @@ impl Search<'_> {
         };
         let first_reduced =
             first_reduced_move(depth, pv_node, ply).filter(|_| u32::from(depth) < empties);
+        let full_depth = first_reduced.unwrap_or(0);
         let adaptive_lmr = !pv_node && empties >= ADAPTIVE_LMR_MIN_EMPTIES;
-        for (index, square) in ordered(board, moves, preferred, depth).enumerate() {
+        let previous =
+            if !pv_node && position.quiescence && alpha.abs() < TERMINAL_UNIT && full_depth != 0 {
+                position.previous_square.map(usize::from)
+            } else {
+                None
+            };
+        let replies = previous.map_or(0, |previous| self.continuation.replies[previous]);
+        let mut tried = 0;
+        for (index, square) in
+            ordered(board, moves, preferred, depth, (replies, full_depth)).enumerate()
+        {
             let child = position.play(square, depth > 2);
             if first_reduced.is_some_and(|first| index >= first)
                 && square.bit() & CORNERS == 0
@@ -584,7 +632,16 @@ impl Search<'_> {
             }
             alpha = alpha.max(value);
             if alpha >= beta {
+                if let Some(previous) = previous
+                    && square.bit() & CORNERS == 0
+                {
+                    self.continuation
+                        .record_cutoff(previous, square, depth, tried);
+                }
                 break;
+            }
+            if index < full_depth {
+                tried |= square.bit() & !CORNERS;
             }
         }
         // Skipped moves were screened against alpha. Preserve that upper bound on a fail-low.
@@ -614,7 +671,7 @@ impl Search<'_> {
     ) -> Option<bool> {
         // Search the children directly so the excluded node never probes or stores its TT bound.
         let child_depth = depth - 1;
-        for square in ordered(position.board, alternatives, None, depth) {
+        for square in ordered(position.board, alternatives, None, depth, (0, 0)) {
             let child = position.play(square, child_depth >= 2);
             let score = -self.negamax(child, child_depth, ply + 1, -threshold, 1 - threshold)?;
             if score >= threshold {
@@ -643,7 +700,8 @@ impl Search<'_> {
     }
 
     fn shallow_preferred(&mut self, position: Position, moves: u64, ply: usize) -> Option<Square> {
-        let candidates = rank_by_mobility(position.board, moves).take(SHALLOW_ORDER_CANDIDATES);
+        let candidates =
+            rank_by_mobility(position.board, moves, None).take(SHALLOW_ORDER_CANDIDATES);
         let mut best = None;
         let mut score = -INF;
         for square in candidates {
@@ -738,17 +796,32 @@ fn ordered(
     moves: u64,
     preferred: Option<Square>,
     depth: u8,
+    continuation: (u64, usize),
 ) -> impl Iterator<Item = Square> {
-    let first = preferred.map_or(0, Square::bit) & moves;
+    let (replies, full_depth) = continuation;
+    let mut first = preferred.map_or(0, Square::bit) & moves;
     let corners = moves & CORNERS & !first;
+    if replies != 0 && (first | corners) == 0 && moves.count_ones() as usize <= full_depth {
+        let reply = replies & moves;
+        if reply.is_power_of_two() {
+            // With every move unreduced, this reply can cut off before mobility scoring.
+            first = reply;
+        }
+    }
     let rest = moves & !(first | corners);
     let rank = depth >= MOBILITY_ORDER_MIN_DEPTH && rest.count_ones() > 1;
+    let promotion = if replies & rest != 0 {
+        let slots = full_depth.saturating_sub((first | corners).count_ones() as usize);
+        (slots > 1).then_some((replies, slots))
+    } else {
+        None
+    };
     // Defer mobility scoring in case the preferred move or a corner cuts off.
     squares(first)
         .chain(squares(corners))
         .chain(squares(if rank { 0 } else { rest }))
         .chain(
-            std::iter::once_with(move || rank.then(|| rank_by_mobility(board, rest)))
+            std::iter::once_with(move || rank.then(|| rank_by_mobility(board, rest, promotion)))
                 .flatten()
                 .flatten(),
         )
@@ -785,10 +858,14 @@ fn root_order(
                 .take(count)
                 .map(|(_, index)| Square::from_index(index as u8)),
         )
-        .chain(ordered(board, remaining, None, depth))
+        .chain(ordered(board, remaining, None, depth, (0, 0)))
 }
 
-fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
+fn rank_by_mobility(
+    board: Board,
+    moves: u64,
+    promotion: Option<(u64, usize)>,
+) -> impl Iterator<Item = Square> {
     let mut ranked = [(0, 0, 0); 64];
     let len = moves.count_ones() as usize;
     for (entry, square) in ranked.iter_mut().zip(squares(moves)) {
@@ -802,6 +879,14 @@ fn rank_by_mobility(board: Board, moves: u64) -> impl Iterator<Item = Square> {
         *entry = (mobility as u8, potential as u8, square.index() as u8);
     }
     ranked[..len].sort_unstable();
+    if let Some((replies, slots)) = promotion
+        && let Some(index) = ranked[..len.min(slots)]
+            .iter()
+            .position(|&(_, _, index)| replies & (1 << index) != 0)
+    {
+        // Only promote a move already scheduled for an unreduced search.
+        ranked[..=index].rotate_right(1);
+    }
     ranked
         .into_iter()
         .take(len)
@@ -850,7 +935,7 @@ mod tests {
         assert_ne!(previous.bit() & moves, 0);
         let depth = 4;
         let mut effort = [0; 64];
-        let initial: Vec<_> = ordered(board, moves, Some(previous), depth).collect();
+        let initial: Vec<_> = ordered(board, moves, Some(previous), depth, (0, 0)).collect();
         let late = *initial.last().unwrap();
         assert_eq!(late.bit() & CORNERS, 0);
         effort[late.index()] = 1_000;
@@ -867,8 +952,14 @@ mod tests {
             .play(Square::parse("c3").unwrap());
         let moves = board.moves();
         let preferred = squares(moves).last().unwrap();
-        let ranked: Vec<_> =
-            ordered(board, moves, Some(preferred), MOBILITY_ORDER_MIN_DEPTH).collect();
+        let ranked: Vec<_> = ordered(
+            board,
+            moves,
+            Some(preferred),
+            MOBILITY_ORDER_MIN_DEPTH,
+            (0, 0),
+        )
+        .collect();
         assert_eq!(ranked[0], preferred);
         assert_eq!(ranked.len(), moves.count_ones() as usize);
         assert_eq!(
@@ -882,6 +973,43 @@ mod tests {
             .collect();
         assert!(counts.is_sorted());
         assert!(counts.first() < counts.last());
+    }
+
+    #[test]
+    fn continuation_changes_only_the_order_of_full_depth_moves() {
+        let board = Board::start();
+        let moves = board.moves();
+        let baseline: Vec<_> = ordered(board, moves, None, 6, (0, 0)).collect();
+        let mut history = ContinuationHistory::new();
+        history.record_cutoff(0, baseline[1], 6, 0);
+        assert!(
+            ordered(board, moves, None, 6, (history.replies[0], LMR_FIRST_MOVE)).eq([
+                baseline[1],
+                baseline[0],
+                baseline[2],
+                baseline[3]
+            ])
+        );
+        assert!(
+            ordered(board, moves, None, 6, (baseline[3].bit(), LMR_FIRST_MOVE))
+                .eq(baseline.iter().copied())
+        );
+        assert!(
+            ordered(
+                board,
+                moves,
+                Some(baseline[0]),
+                6,
+                (baseline[2].bit(), LMR_FIRST_MOVE)
+            )
+            .eq([baseline[0], baseline[2], baseline[1], baseline[3]])
+        );
+        assert!(ordered(board, moves, None, 4, (baseline[3].bit(), 6)).eq([
+            baseline[3],
+            baseline[0],
+            baseline[1],
+            baseline[2]
+        ]));
     }
 
     #[test]
@@ -900,7 +1028,7 @@ mod tests {
         assert_eq!(risky_replies.count_ones() + 1, safe_replies.count_ones());
         assert_ne!(risky_replies & CORNERS, 0);
         assert_eq!(safe_replies & CORNERS, 0);
-        assert!(rank_by_mobility(board, moves).eq([safe, risky]));
+        assert!(rank_by_mobility(board, moves, None).eq([safe, risky]));
 
         let fewer_targets = Square::parse("g3").unwrap();
         let moves = risky.bit() | fewer_targets.bit();
@@ -911,7 +1039,7 @@ mod tests {
             risky_replies.count_ones()
                 + CORNER_REPLY_PENALTY * (risky_replies & CORNERS).count_ones()
         );
-        assert!(rank_by_mobility(board, moves).eq([fewer_targets, risky]));
+        assert!(rank_by_mobility(board, moves, None).eq([fewer_targets, risky]));
     }
 
     #[test]
@@ -924,7 +1052,7 @@ mod tests {
         let moves = board.moves();
         assert_eq!(moves.count_ones(), SHALLOW_ORDER_MIN_MOVES);
         assert_eq!(moves & CORNERS, 0);
-        let ranked: Vec<_> = rank_by_mobility(board, moves)
+        let ranked: Vec<_> = rank_by_mobility(board, moves, None)
             .take(SHALLOW_ORDER_CANDIDATES)
             .collect();
         let selected = ranked
@@ -950,6 +1078,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1014,6 +1143,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1095,6 +1225,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -1138,6 +1269,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1429,6 +1561,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -1507,6 +1640,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };

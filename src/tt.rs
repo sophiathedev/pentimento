@@ -22,6 +22,7 @@ pub fn zobrist_key(board: Board, side: Color, rule: Rule) -> u64 {
 pub(crate) struct Position {
     pub board: Board,
     pub quiescence: bool,
+    pub previous_square: Option<u8>,
     key: u64,
     side: Color,
 }
@@ -45,6 +46,7 @@ impl Position {
             key,
             side,
             quiescence: rule == Rule::Othello,
+            previous_square: None,
         }
     }
 
@@ -75,6 +77,7 @@ impl Position {
             key,
             side: self.side.other(),
             quiescence: self.quiescence,
+            previous_square: Some(square.index() as u8),
         }
     }
 
@@ -84,6 +87,7 @@ impl Position {
             key: self.key ^ TURN,
             side: self.side.other(),
             quiescence: self.quiescence,
+            previous_square: None,
         }
     }
 }
@@ -285,11 +289,14 @@ mod tests {
                         break;
                     }
                     position = position.passed();
+                    assert_eq!(position.previous_square, None);
                     passes += 1;
                 } else {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let choice = ((seed >> 32) as usize) % moves.count_ones() as usize;
-                    position = position.play(squares(moves).nth(choice).unwrap(), true);
+                    let square = squares(moves).nth(choice).unwrap();
+                    position = position.play(square, true);
+                    assert_eq!(position.previous_square, Some(square.index() as u8));
                 }
             }
         }

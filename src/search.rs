@@ -50,6 +50,8 @@ pub struct Limits {
 
 pub struct Iteration {
     pub depth: u8,
+    /// False when a verified root move is reported from an interrupted iteration.
+    pub complete: bool,
     pub seldepth: usize,
     pub score: i32,
     pub nodes: u64,
@@ -59,8 +61,8 @@ pub struct Iteration {
     pub pv: Vec<Action>,
 }
 
-/// Return the best action from the deepest completed iteration, or a legal
-/// fallback if stopped earlier. A root mask without a legal move returns None.
+/// Return the best verified root action, or a legal fallback if stopped earlier.
+/// A root mask without a legal move returns None.
 pub fn search(
     board: Board,
     rule: Rule,
@@ -95,6 +97,7 @@ pub fn search_with_table(
     if best == Action::GameOver {
         report(Iteration {
             depth: 0,
+            complete: true,
             seldepth: 0,
             score: terminal(board),
             nodes: 0,
@@ -116,20 +119,31 @@ pub fn search_with_table(
         nodes: 0,
         seldepth: 0,
         root_effort: [0; 64],
+        partial_root: None,
         continuation: ContinuationHistory::new(),
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
     let occupied = board.count();
     let max_depth = search.limits.depth.min((64 - occupied) as u8);
-    // XOT starts with eight placements on top of the four initial discs.
+    // Standard XOT starts at 12 discs after eight placements.
     let opening_clock = rule == Rule::Othello && (12..=24).contains(&occupied);
     let mut scores = [None; 4];
     let mut stable_iterations = 0;
     for depth in 1..=max_depth {
         let window = aspiration_window(depth, scores);
-        let Some((score, action)) = search.iteration(root, allowed, depth, best, window) else {
-            break;
+        let (score, action, complete) = match search.iteration(root, allowed, depth, best, window) {
+            Some((score, action)) => (score, action, true),
+            None if rule == Rule::Othello
+                && search.limits.time.is_some()
+                && !stop.load(Ordering::Relaxed) =>
+            {
+                let Some((score, action)) = search.partial_root else {
+                    break;
+                };
+                (score, action, false)
+            }
+            None => break,
         };
         let stable = action == best
             && scores[0].is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
@@ -139,6 +153,7 @@ pub fn search_with_table(
         scores[0] = Some(score);
         report(Iteration {
             depth,
+            complete,
             seldepth: search.seldepth,
             score,
             nodes: search.nodes,
@@ -147,7 +162,8 @@ pub fn search_with_table(
             hashfull: search.table.hashfull(),
             pv: search.pv[0].clone(),
         });
-        if search.expired()
+        if !complete
+            || search.expired()
             || (stable
                 && search.limits.soft_time.is_some_and(|limit| {
                     let budget = if opening_clock {
@@ -203,6 +219,7 @@ struct Search<'a> {
     nodes: u64,
     seldepth: usize,
     root_effort: [u64; 64],
+    partial_root: Option<(i32, Action)>,
     continuation: ContinuationHistory,
     table: &'a mut TranspositionTable,
     pv: Vec<Vec<Action>>,
@@ -269,19 +286,27 @@ impl Search<'_> {
         mut window: [i32; 2],
     ) -> Option<(i32, Action)> {
         self.seldepth = 0;
+        let incumbent = preferred;
         let mut effort = [0; 64];
         let mut margin = (window[1] - window[0]) / 2;
 
         loop {
+            self.partial_root = None;
             let [alpha, beta] = window;
-            let (score, action) = match preferred {
+            let result = match preferred {
                 Action::Play(previous) => {
-                    self.root(position, moves, depth, previous, window, &mut effort)?
+                    self.root(position, moves, depth, previous, window, &mut effort)
                 }
-                Action::Pass => (self.negamax(position, depth, 0, alpha, beta)?, Action::Pass),
+                Action::Pass => self
+                    .negamax(position, depth, 0, alpha, beta)
+                    .map(|score| (score, Action::Pass)),
                 Action::GameOver => unreachable!(),
             };
-            // A result on either boundary is only a bound. Publish after a completed proof.
+            if preferred != incumbent {
+                self.partial_root = None;
+            }
+            let (score, action) = result?;
+            // An aspiration retry cannot carry over a move from a failed window.
             if score <= alpha {
                 window[0] = (score - margin).max(-INF);
             } else if score >= beta {
@@ -291,6 +316,7 @@ impl Search<'_> {
                 self.root_effort = effort;
                 return Some((score, action));
             }
+            self.partial_root = None;
             if self.expired() {
                 return None;
             }
@@ -314,13 +340,14 @@ impl Search<'_> {
         let mut best = previous;
         for square in root_order(position.board, moves, previous, depth, &self.root_effort) {
             let before = self.nodes;
+            let first = score == -INF;
             let value = self.search_child(
                 position.play(square, depth > 2),
                 depth - 1,
                 1,
                 alpha,
                 beta,
-                score == -INF,
+                first,
             )?;
             effort[square.index()] += self.nodes - before;
             if value > score {
@@ -332,7 +359,12 @@ impl Search<'_> {
             }
             if value > alpha {
                 alpha = value;
-                self.set_pv(0, Action::Play(square));
+                let action = Action::Play(square);
+                self.set_pv(0, action);
+                if !first {
+                    // This full-window result beat the incumbent, which was searched first.
+                    self.partial_root = Some((value, action));
+                }
             }
         }
         Some((score, Action::Play(best)))
@@ -368,24 +400,30 @@ impl Search<'_> {
         beta: i32,
     ) -> Option<i32> {
         if depth == 0 {
-            self.horizon(position, ply, alpha, beta)
+            self.horizon(position.board, position.quiescence, ply, alpha, beta)
         } else {
             self.negamax_inner(position, depth, ply, alpha, beta)
         }
     }
 
-    fn horizon(&mut self, position: Position, ply: usize, alpha: i32, beta: i32) -> Option<i32> {
+    fn horizon(
+        &mut self,
+        board: Board,
+        quiescence: bool,
+        ply: usize,
+        alpha: i32,
+        beta: i32,
+    ) -> Option<i32> {
         self.visit()?;
         self.seldepth = self.seldepth.max(ply);
         let pv_node = alpha + 1 < beta;
         if pv_node {
             self.pv[ply].clear();
         }
-        let board = position.board;
         let (moves, opponent_moves) = board.moves_both();
         if moves == 0 {
             if self.rule == Rule::Othello && opponent_moves != 0 {
-                let score = -self.horizon(position.passed(), ply + 1, -beta, -alpha)?;
+                let score = -self.horizon(board.passed(), quiescence, ply + 1, -beta, -alpha)?;
                 if pv_node {
                     self.set_pv(ply, Action::Pass);
                 }
@@ -393,16 +431,17 @@ impl Search<'_> {
             }
             return Some(terminal(board));
         }
-        if !position.quiescence || moves & CORNERS == 0 {
+        if !quiescence || moves & CORNERS == 0 {
             return Some(evaluate_with_moves(board, moves, opponent_moves));
         }
-        self.search_horizon_moves(position.without_quiescence(), moves, ply, alpha, beta)
+        self.search_horizon_moves(board, moves, false, ply, alpha, beta)
     }
 
     fn search_horizon_moves(
         &mut self,
-        position: Position,
+        board: Board,
         moves: u64,
+        quiescence: bool,
         ply: usize,
         mut alpha: i32,
         beta: i32,
@@ -411,8 +450,8 @@ impl Search<'_> {
         let corners = moves & CORNERS;
         let mut score = -INF;
         for square in squares(corners).chain(squares(moves ^ corners)) {
-            let child = position.play(square, false);
-            let value = -self.horizon(child, ply + 1, -beta, -alpha)?;
+            let child = board.play(square);
+            let value = -self.horizon(child, quiescence, ply + 1, -beta, -alpha)?;
             score = score.max(value);
             if value > alpha {
                 if pv_node && value < beta {
@@ -482,7 +521,7 @@ impl Search<'_> {
             return Some(terminal(board));
         }
         if depth == 1 {
-            return self.search_horizon_moves(position, moves, ply, alpha, beta);
+            return self.search_horizon_moves(board, moves, position.quiescence, ply, alpha, beta);
         }
         if !pv_node
             && position.quiescence
@@ -1078,6 +1117,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            partial_root: None,
             continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
@@ -1143,6 +1183,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            partial_root: None,
             continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
@@ -1227,6 +1268,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                partial_root: None,
                 continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
@@ -1271,6 +1313,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            partial_root: None,
             continuation: ContinuationHistory::new(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
@@ -1564,6 +1607,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                partial_root: None,
                 continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
@@ -1643,6 +1687,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                partial_root: None,
                 continuation: ContinuationHistory::new(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
@@ -1674,6 +1719,49 @@ mod tests {
             assert_eq!(score, expected);
             assert_eq!(search.pv[0].first(), Some(&action));
             assert!(search.root_effort.iter().any(|&nodes| nodes != 0));
+        }
+    }
+
+    #[test]
+    fn timed_search_keeps_a_verified_root_improvement_on_interruption() {
+        let board = ["f5", "d6", "c3", "f4", "e6", "f7", "e7", "f3"]
+            .into_iter()
+            .fold(Board::start(), |board, square| {
+                board.play(Square::parse(square).unwrap())
+            });
+        assert_eq!(board.count(), 12);
+        let incumbent = Action::Play(Square::parse("d3").unwrap());
+        let challenger = Action::Play(Square::parse("e3").unwrap());
+        let run = |nodes, time| {
+            let mut seen = Vec::new();
+            let action = search_with_table(
+                board,
+                Color::Black,
+                Rule::Othello,
+                Limits {
+                    depth: 3,
+                    nodes: Some(nodes),
+                    time,
+                    soft_time: None,
+                    root_moves: None,
+                },
+                &AtomicBool::new(false),
+                &mut TranspositionTable::new(1).unwrap(),
+                |iteration| {
+                    assert_eq!(iteration.pv.first(), Some(&iteration.action));
+                    seen.push((iteration.depth, iteration.complete, iteration.action));
+                },
+            );
+            (action, seen)
+        };
+        let time = Some(Duration::from_secs(5));
+        let (action, seen) = run(252, time);
+        assert_eq!(action, Some(challenger));
+        assert_eq!(seen[1..], [(2, true, incumbent), (3, false, challenger)]);
+        for (nodes, time) in [(60, time), (252, None)] {
+            let (action, seen) = run(nodes, time);
+            assert_eq!(action, Some(incumbent));
+            assert_eq!(seen.last(), Some(&(2, true, incumbent)));
         }
     }
 

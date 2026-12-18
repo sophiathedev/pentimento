@@ -215,6 +215,15 @@ impl Worker {
                             &run.stop,
                             table,
                             |info| {
+                                if !info.complete {
+                                    run.emit(format_args!(
+                                        "info string verified root move {} at depth {} score cp {}",
+                                        action_text(info.action),
+                                        info.depth,
+                                        info.score
+                                    ));
+                                    return;
+                                }
                                 run.progress(
                                     format_args!("depth {} seldepth {}", info.depth, info.seldepth),
                                     info.score,

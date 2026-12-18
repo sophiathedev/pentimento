@@ -24,7 +24,7 @@ pub(crate) struct Position {
     pub quiescence: bool,
     pub previous_square: Option<u8>,
     key: u64,
-    side: Color,
+    pub side: Color,
 }
 
 impl Position {

@@ -124,6 +124,7 @@ pub fn search_with_table(
         root_effort: [0; 64],
         partial_root: None,
         continuation: ContinuationHistory::new(),
+        cutoff_history: [CutoffHistory::new(); 2],
         table,
         pv: vec![Vec::new(); MAX_PLY],
     };
@@ -224,6 +225,7 @@ struct Search<'a> {
     root_effort: [u64; 64],
     partial_root: Option<(i32, Action)>,
     continuation: ContinuationHistory,
+    cutoff_history: [CutoffHistory; 2],
     table: &'a mut TranspositionTable,
     pv: Vec<Vec<Action>>,
 }
@@ -258,6 +260,30 @@ impl ContinuationHistory {
         } else {
             self.replies[previous] &= !reply.bit();
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CutoffHistory {
+    rates: [u8; 64],
+    preferred: u64,
+}
+
+impl CutoffHistory {
+    const fn new() -> Self {
+        Self {
+            rates: [112; 64],
+            preferred: 0,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, square: Square, cutoff: bool) {
+        let rate = &mut self.rates[square.index()];
+        // Exponential average with 1/16 weight on the latest trial.
+        *rate = ((15 * u16::from(*rate) + 256 * u16::from(cutoff) + 8) >> 4) as u8;
+        let bit = square.bit();
+        self.preferred = (self.preferred & !bit) | (u64::from(*rate >= 128).wrapping_neg() & bit);
     }
 }
 
@@ -489,6 +515,35 @@ impl Search<'_> {
         Some(score)
     }
 
+    fn depth_one_null_window(
+        &mut self,
+        position: Position,
+        moves: u64,
+        ply: usize,
+        beta: i32,
+    ) -> Option<i32> {
+        let side = usize::from(position.side == Color::White);
+        let corners = moves & CORNERS;
+        let ordinary = moves ^ corners;
+        let preferred = ordinary & self.cutoff_history[side].preferred;
+        let first = preferred.isolate_lowest_one();
+        let mut score = -INF;
+        for square in squares(corners)
+            .chain(squares(first))
+            .chain(squares(ordinary ^ first))
+        {
+            let child = position.board.play(square);
+            let value = -self.horizon(child, position.quiescence, ply + 1, -beta, 1 - beta)?;
+            let cutoff = value >= beta;
+            self.cutoff_history[side].record(square, cutoff);
+            if cutoff {
+                return Some(value);
+            }
+            score = score.max(value);
+        }
+        Some(score)
+    }
+
     fn negamax_inner(
         &mut self,
         position: Position,
@@ -544,6 +599,9 @@ impl Search<'_> {
             return Some(terminal(board));
         }
         if depth == 1 {
+            if !pv_node && moves.count_ones() > 1 {
+                return self.depth_one_null_window(position, moves, ply, beta);
+            }
             return self.search_horizon_moves(board, moves, position.quiescence, ply, alpha, beta);
         }
         if !pv_node
@@ -984,6 +1042,55 @@ mod tests {
     }
 
     #[test]
+    fn depth_one_cutoff_history_learns_from_tried_moves_for_the_side_to_move() {
+        let board = Board::start();
+        let moves = board.moves();
+        let preferred = squares(moves).last().unwrap();
+        let position = Position::new(board, Color::White, Rule::Othello);
+        let mut table = TranspositionTable::default();
+        let stop = AtomicBool::new(false);
+        let mut search = Search {
+            rule: Rule::Othello,
+            stop: &stop,
+            start: Instant::now(),
+            limits: Limits {
+                depth: 1,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            nodes: 0,
+            seldepth: 0,
+            root_effort: [0; 64],
+            partial_root: None,
+            continuation: ContinuationHistory::new(),
+            cutoff_history: [CutoffHistory::new(); 2],
+            table: &mut table,
+            pv: vec![Vec::new(); MAX_PLY],
+        };
+        for _ in 0..2 {
+            search.cutoff_history[1].record(preferred, true);
+        }
+        assert_eq!(search.cutoff_history[1].preferred, preferred.bit());
+
+        let beta = reference(board, 1);
+        assert_eq!(search.negamax(position, 1, 0, beta - 1, beta), Some(beta));
+        assert_eq!(search.nodes, 2);
+        let rates = search.cutoff_history[1].rates;
+        for square in squares(moves ^ preferred.bit()) {
+            assert_eq!(rates[square.index()], CutoffHistory::new().rates[0]);
+        }
+
+        assert_eq!(search.negamax(position, 1, 0, beta, beta + 1), Some(beta));
+        assert_eq!(search.nodes, 3 + u64::from(moves.count_ones()));
+        for square in squares(moves) {
+            assert!(search.cutoff_history[1].rates[square.index()] < rates[square.index()]);
+        }
+        assert_eq!(search.cutoff_history[0].rates, CutoffHistory::new().rates);
+    }
+
+    #[test]
     fn root_effort_keeps_pv_and_corners_first() {
         let board = Board::from_diagram(
             "----------XXO---OOOOO---OOOXO---OOOXOOO-OOXXXO--O-OOXX---OOO-XX-",
@@ -1142,6 +1249,7 @@ mod tests {
             root_effort: [0; 64],
             partial_root: None,
             continuation: ContinuationHistory::new(),
+            cutoff_history: [CutoffHistory::new(); 2],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1208,6 +1316,7 @@ mod tests {
             root_effort: [0; 64],
             partial_root: None,
             continuation: ContinuationHistory::new(),
+            cutoff_history: [CutoffHistory::new(); 2],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1293,6 +1402,7 @@ mod tests {
                 root_effort: [0; 64],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
+                cutoff_history: [CutoffHistory::new(); 2],
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -1338,6 +1448,7 @@ mod tests {
             root_effort: [0; 64],
             partial_root: None,
             continuation: ContinuationHistory::new(),
+            cutoff_history: [CutoffHistory::new(); 2],
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1632,6 +1743,7 @@ mod tests {
                 root_effort: [0; 64],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
+                cutoff_history: [CutoffHistory::new(); 2],
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -1712,6 +1824,7 @@ mod tests {
                 root_effort: [0; 64],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
+                cutoff_history: [CutoffHistory::new(); 2],
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };

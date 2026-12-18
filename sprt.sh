@@ -13,7 +13,7 @@ Usage: ${0##*/} <baseline-commit> [options]
   --engine-threads N       Threads per engine, when supported
   --evalfile PATH          Candidate EvalFile (alias: --candidate-evalfile)
   --baseline-evalfile PATH Baseline EvalFile
-  --openings PATH          Opening suite (default: XOT large, 10784 positions)
+  --openings PATH          Opening suite (default: XOT large, 10784 positions with 12 discs)
   --opening-seed N         Shuffle seed (default for XOT: current timestamp; 0 disables)
   --elo0 E --elo1 E --alpha P --beta P --draw-rate P
   --timeout MS --max-plies N --json
@@ -153,7 +153,7 @@ if [[ -z $openings ]]; then
         mv "$xot_source" "$xot"
     fi
     openings="$run/openings.txt"
-    # The XOT list uses compact coordinates. FastOthello reads space-separated moves.
+    # Eight placements from the four-disc start give standard 12-disc XOT positions.
     LC_ALL=C awk '{
         sub(/\r$/, "")
         for (i = 1; i <= length($0); i += 2)

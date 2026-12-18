@@ -24,6 +24,9 @@ const CONTINUATION_MIN_SCORE: i16 = 24;
 const ADAPTIVE_LMR_MIN_EMPTIES: u32 = 24;
 const DEEP_LMR_OPENING_MARGIN: i32 = 20;
 const DEEP_LMR_MARGIN: i32 = 32;
+const ROOT_LMR_MIN_DEPTH: u8 = 10;
+const ROOT_LMR_FIRST_MOVE: usize = 3;
+const ROOT_LMR_MARGIN: i32 = 12;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 28;
@@ -338,17 +341,33 @@ impl Search<'_> {
         let [mut alpha, beta] = window;
         let mut score = -INF;
         let mut best = previous;
-        for square in root_order(position.board, moves, previous, depth, &self.root_effort) {
+        let reduce_root = depth >= ROOT_LMR_MIN_DEPTH
+            && u32::from(depth) < 64 - position.board.count()
+            && alpha.abs().max(beta.abs()) < TERMINAL_UNIT;
+        let cheap_refutation = self.root_effort[previous.index()] / 4;
+        let mut skipped = false;
+        for (index, square) in
+            root_order(position.board, moves, previous, depth, &self.root_effort).enumerate()
+        {
             let before = self.nodes;
             let first = score == -INF;
-            let value = self.search_child(
-                position.play(square, depth > 2),
-                depth - 1,
-                1,
-                alpha,
-                beta,
-                first,
-            )?;
+            let child = position.play(square, depth > 2);
+            let prior_effort = self.root_effort[square.index()];
+            if reduce_root
+                && index >= ROOT_LMR_FIRST_MOVE
+                && square.bit() & CORNERS == 0
+                && alpha.abs() < TERMINAL_UNIT
+                && (64..=cheap_refutation).contains(&prior_effort)
+            {
+                let threshold = alpha - ROOT_LMR_MARGIN;
+                let reduced = -self.negamax(child, depth - 3, 1, -threshold - 1, -threshold)?;
+                if reduced <= threshold {
+                    effort[square.index()] += self.nodes - before;
+                    skipped = true;
+                    continue;
+                }
+            }
+            let value = self.search_child(child, depth - 1, 1, alpha, beta, first)?;
             effort[square.index()] += self.nodes - before;
             if value > score {
                 score = value;
@@ -366,6 +385,10 @@ impl Search<'_> {
                     self.partial_root = Some((value, action));
                 }
             }
+        }
+        if skipped {
+            // Preserve the original upper bound when reduced moves were screened on a fail-low.
+            score = score.max(window[0]);
         }
         Some((score, Action::Play(best)))
     }
@@ -1763,6 +1786,38 @@ mod tests {
             assert_eq!(action, Some(incumbent));
             assert_eq!(seen.last(), Some(&(2, true, incumbent)));
         }
+    }
+
+    #[test]
+    fn root_lmr_retains_a_full_depth_score_for_the_principal_move() {
+        let board = Board::from_diagram(
+            "-------------------X-O-----XOOX---OOXO------XO------------------",
+            Color::Black,
+        )
+        .unwrap();
+        assert_eq!(board.count(), 12);
+        let mut final_result = None;
+        let action = search_with_table(
+            board,
+            Color::Black,
+            Rule::Othello,
+            Limits {
+                depth: ROOT_LMR_MIN_DEPTH,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            &AtomicBool::new(false),
+            &mut TranspositionTable::new(1).unwrap(),
+            |info| final_result = Some(info),
+        );
+        let info = final_result.unwrap();
+        let best = Action::Play(Square::parse("e3").unwrap());
+        assert!(info.complete);
+        assert_eq!((info.depth, info.score), (ROOT_LMR_MIN_DEPTH, 46));
+        assert_eq!(info.pv.first(), Some(&best));
+        assert_eq!(action, Some(best));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use pentimento::perft::{PerftMode, Rule, divide_with_mode};
 use pentimento::solver;
 use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable, zobrist_key};
 
+mod nboard;
 mod uci_search;
 use uci_search::{Worker, action_text};
 
@@ -36,12 +37,17 @@ impl Default for Uci {
 
 fn main() -> io::Result<()> {
     let mut uci = Uci::default();
-    for line in io::stdin().lock().lines() {
+    let mut lines = io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let line = line?;
         let tokens: Vec<_> = line.split_ascii_whitespace().collect();
         let mut response = Vec::new();
         match tokens.as_slice() {
             ["quit" | "exit"] => break,
+            ["nboard", version @ ("1" | "2")] => {
+                uci.finish_search(false);
+                return nboard::run(lines, *version == "1");
+            }
             _ => uci.command(&tokens, &mut response)?,
         }
         if !response.is_empty() {

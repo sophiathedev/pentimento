@@ -15,6 +15,23 @@ const MIN_TT_EMPTIES: u32 = 7;
 const MIN_PATTERN_ORDER_EMPTIES: u32 = 11;
 const PATTERN_ORDER_DIVISOR: i32 = 16;
 const SELECTIVE_MIN_EMPTIES: u32 = 12;
+const MIN_STABILITY_EMPTIES: u32 = 8;
+const A_FILE: u64 = 0x0101_0101_0101_0101;
+const H_FILE: u64 = A_FILE << 7;
+const EDGES: u64 = 0xff81_8181_8181_81ff;
+const STABLE_EDGE_COUNTS: [u8; 256] = {
+    let mut counts = [0; 256];
+    let mut index = 0;
+    while index < counts.len() {
+        let bits = index as u8;
+        let low = 0xff_u16 >> (8 - bits.trailing_ones());
+        let high = 0xff_u16 << (8 - bits.leading_ones());
+        let stable = (low | high) as u8;
+        counts[index] = stable.count_ones() as u8 | ((stable & 0x7e).count_ones() as u8) << 4;
+        index += 1;
+    }
+    counts
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Solution {
@@ -209,6 +226,8 @@ impl<F: FnMut(u64) -> bool> Search<F> {
             (remaining >= MIN_TT_EMPTIES).then(|| table_slot(board) & (self.table.len() - 1));
         let entry = slot.and_then(|slot| self.table[slot].filter(|hit| hit.board == board));
         let selective = SELECTIVE && remaining >= SELECTIVE_MIN_EMPTIES;
+        // A stability bound has no best-move witness, so cut only against the caller's alpha.
+        let requested_alpha = alpha;
         if let Some(hit) = entry {
             if hit.lower == hit.upper || hit.lower >= beta {
                 return Some((hit.lower, Action::Play(hit.best())));
@@ -220,6 +239,14 @@ impl<F: FnMut(u64) -> bool> Search<F> {
                 alpha = alpha.max(hit.lower);
                 beta = beta.min(hit.upper);
             }
+        }
+        if !SELECTIVE
+            && remaining >= MIN_STABILITY_EMPTIES
+            // Even all 28 edge discs only establish an upper bound of +8.
+            && requested_alpha >= 8
+            && let Some(upper) = stable_upper_bound(board, requested_alpha)
+        {
+            return Some((upper, Action::Play(first)));
         }
 
         let original_alpha = alpha;
@@ -427,6 +454,36 @@ impl<F: FnMut(u64) -> bool> Search<F> {
     }
 }
 
+#[inline]
+fn stable_upper_bound(board: Board, alpha: i8) -> Option<i8> {
+    let (player, opponent) = board.bitboards();
+    if 64 - 2 * (opponent & EDGES).count_ones() as i8 > alpha {
+        return None;
+    }
+    let upper = 64 - 2 * stable_edge_count(opponent, player | opponent);
+    (upper <= alpha).then_some(upper)
+}
+
+fn stable_edge_count(discs: u64, occupied: u64) -> i8 {
+    fn file<const SHIFT: u32>(bits: u64) -> u8 {
+        (((bits >> SHIFT) & A_FILE).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+    }
+
+    fn count<const INNER: bool>(bits: u8, full: bool) -> u8 {
+        if full {
+            return (if INNER { bits & 0x7e } else { bits }).count_ones() as u8;
+        }
+        let count = STABLE_EDGE_COUNTS[usize::from(bits)];
+        if INNER { count >> 4 } else { count & 15 }
+    }
+
+    // Full edges cannot be flipped. On other edges only runs anchored at a corner count.
+    (count::<false>(discs as u8, occupied as u8 == u8::MAX)
+        + count::<false>((discs >> 56) as u8, occupied >> 56 == u64::from(u8::MAX))
+        + count::<true>(file::<0>(discs), occupied & A_FILE == A_FILE)
+        + count::<true>(file::<7>(discs), occupied & H_FILE == H_FILE)) as i8
+}
+
 fn empty_squares(board: Board) -> u64 {
     let (player, opponent) = board.bitboards();
     !(player | opponent)
@@ -457,6 +514,37 @@ fn odd_quadrants(empties: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::board::Color;
+
+    #[test]
+    fn stability_counts_corner_runs_and_full_edges() {
+        assert_eq!(stable_edge_count(CORNERS, CORNERS), 4);
+        assert_eq!(stable_edge_count(EDGES, EDGES), 28);
+        assert_eq!(stable_edge_count(0x55, 0x55), 1);
+        assert_eq!(stable_edge_count(0x55, 0xff), 4);
+    }
+
+    #[test]
+    fn stability_upper_bound_preserves_the_raw_terminal_margin() {
+        let mut diagram = [b'X'; 64];
+        diagram[1] = b'O';
+        for square in [2, 18, 20, 26, 28, 34, 36, 42] {
+            diagram[square] = b'-';
+        }
+        let board =
+            Board::from_diagram(std::str::from_utf8(&diagram).unwrap(), Color::Black).unwrap();
+        let best = Action::Play(Square::parse("c1").unwrap());
+        let exact = solve(board).unwrap();
+        assert_eq!((exact.margin, exact.action), (57, best));
+
+        let node = board.passed();
+        let mut search = Search::new(8, |_| true);
+        let (score, action) = search
+            .negamax::<false>(node, None, empty_squares(node), 12, 13)
+            .unwrap();
+        assert_eq!(score, 12);
+        assert_eq!(search.nodes, 1);
+        assert!(matches!(action, Action::Play(square) if square.bit() & node.moves() != 0));
+    }
 
     #[test]
     fn complementary_bounds_keep_the_lower_bound_move() {

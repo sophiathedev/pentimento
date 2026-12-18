@@ -1162,6 +1162,8 @@ mod tests {
         let position = Position::new(board, Color::Black, Rule::Othello);
         let square = squares(board.moves()).next().unwrap();
         let mut table = TranspositionTable::new(1).unwrap();
+        table.store(position, 6, 0, square, Bound::Exact);
+        let mut hit = table.get(position).unwrap();
         for (score, bound, alpha, expected) in [
             (32, Bound::Lower, 15, Some(16)),
             (31, Bound::Lower, 15, None),
@@ -1171,14 +1173,14 @@ mod tests {
             (-32, Bound::Exact, -16, Some(-16)),
             (TERMINAL_UNIT, Bound::Exact, 15, None),
         ] {
-            table.store(position, 6, score, square, bound);
-            let hit = table.get(position).unwrap();
+            hit.score = score;
+            hit.bound = bound;
             assert_eq!(deeper_tt_cutoff(hit, 4, alpha, alpha + 1), expected);
             assert_eq!(deeper_tt_cutoff(hit, 5, alpha, alpha + 1), None);
             assert_eq!(deeper_tt_cutoff(hit, 6, alpha, alpha + 1), None);
         }
-        table.store(position, 6, 48, square, Bound::Lower);
-        let hit = table.get(position).unwrap();
+        hit.score = 48;
+        hit.bound = Bound::Lower;
         assert_eq!(deeper_tt_cutoff(hit, 5, 15, 16), Some(16));
         assert_eq!(deeper_tt_cutoff(hit, 5, 16, 17), None);
     }
@@ -1277,6 +1279,7 @@ mod tests {
             .table
             .store(probe_position, 2, probe_beta - 1, best, Bound::Exact);
         assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
+        *search.table = TranspositionTable::new(1).unwrap();
         search
             .table
             .store(probe_position, 2, probe_beta, best, Bound::Lower);

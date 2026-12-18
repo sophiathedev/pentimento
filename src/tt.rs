@@ -236,7 +236,14 @@ impl TranspositionTable {
         };
         let slot = if let Some(slot) = bucket.find(position) {
             let entry = &mut bucket.entries[slot];
-            if entry.depth > depth {
+            let weaker_bound = entry.depth == depth
+                && match (entry.bound, bound) {
+                    (Bound::Exact, Bound::Lower | Bound::Upper) => true,
+                    (Bound::Lower, Bound::Lower) => score < entry.score,
+                    (Bound::Upper, Bound::Upper) => score > entry.score,
+                    _ => false,
+                };
+            if entry.depth > depth || weaker_bound {
                 entry.generation = generation;
                 return;
             }
@@ -348,5 +355,50 @@ mod tests {
         assert_eq!(table.get(root).unwrap().score, 11);
         assert_eq!(table.get(child).unwrap().score, 33);
         assert_eq!(table.occupied, 2);
+    }
+
+    #[test]
+    fn table_keeps_exact_and_tighter_bounds_at_equal_depth() {
+        use Bound::{Exact, Lower, Upper};
+        let position = Position::new(Board::start(), Color::Black, Rule::Othello);
+        let mut moves = squares(position.board.moves());
+        let first = moves.next().unwrap();
+        let second = moves.next().unwrap();
+
+        for (old, incoming, keep) in [
+            ((6, 20, Exact), (6, 16, Lower), true),
+            ((6, 20, Exact), (6, 24, Upper), true),
+            ((6, 20, Lower), (6, 16, Lower), true),
+            ((6, 20, Upper), (6, 24, Upper), true),
+            ((6, 20, Lower), (6, 24, Lower), false),
+            ((6, 20, Upper), (6, 16, Upper), false),
+            ((6, 20, Lower), (6, 20, Lower), false),
+            ((6, 20, Lower), (6, 24, Upper), false),
+            ((6, 20, Lower), (6, 24, Exact), false),
+            ((6, 20, Exact), (7, 16, Lower), false),
+            ((6, 20, Lower), (5, 24, Exact), true),
+        ] {
+            let mut table = TranspositionTable {
+                buckets: vec![Bucket::EMPTY],
+                ..TranspositionTable::default()
+            };
+            table.store(position, old.0, old.1, first, old.2);
+            table.new_search();
+            table.store(position, incoming.0, incoming.1, second, incoming.2);
+
+            let ((depth, score, bound), square) = if keep {
+                (old, first)
+            } else {
+                (incoming, second)
+            };
+            let hit = table.get(position).unwrap();
+            assert_eq!((hit.depth, hit.score, hit.best()), (depth, score, square));
+            assert_eq!(
+                std::mem::discriminant(&hit.bound),
+                std::mem::discriminant(&bound)
+            );
+            assert_eq!(hit.generation, table.generation);
+            assert_eq!(table.occupied, 1);
+        }
     }
 }

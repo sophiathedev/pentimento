@@ -219,16 +219,16 @@ impl Worker {
                             |info| {
                                 if !info.complete {
                                     run.emit(format_args!(
-                                        "info string verified root move {} at depth {}@?% score cp {}",
+                                        "info string verified root move {} at depth {}@{} score cp {}",
                                         action_text(info.action),
                                         info.depth,
+                                        info.selectivity,
                                         info.score
                                     ));
                                     return;
                                 }
-                                let confidence = if info.action == Action::GameOver { "100" } else { "?" };
                                 run.progress(
-                                    (u32::from(info.depth), confidence),
+                                    (u32::from(info.depth), info.selectivity),
                                     info.score,
                                     info.nodes,
                                     start.elapsed(),
@@ -304,7 +304,7 @@ impl Control {
         let pv = [solution.action];
         let depth = 64 - board.count();
         self.progress(
-            (depth, "100"),
+            (depth, search::Selectivity::Exact),
             i32::from(margin) * search::TERMINAL_UNIT,
             nodes,
             elapsed,
@@ -323,7 +323,7 @@ impl Control {
 
     fn progress(
         &self,
-        (depth, confidence): (u32, &str),
+        (depth, selectivity): (u32, search::Selectivity),
         score: i32,
         nodes: u64,
         elapsed: Duration,
@@ -343,7 +343,7 @@ impl Control {
             }
         }
         self.emit(format_args!(
-            "info depth {depth} selectivity {depth}@{confidence}% score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
+            "info depth {depth} selectivity {depth}@{selectivity} score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
         ));
     }
 

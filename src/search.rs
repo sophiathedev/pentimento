@@ -47,6 +47,24 @@ const DEEP_TT_ODD_MARGIN: i32 = 32;
 const TT_PREFETCH_MIN_DEPTH: u8 = 6;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selectivity {
+    Exact,
+    /// Target agreement for the calibrated Multi-ProbCut policy.
+    MultiProbCut95,
+    Unspecified,
+}
+
+impl std::fmt::Display for Selectivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Exact => "100%",
+            Self::MultiProbCut95 => "95%",
+            Self::Unspecified => "?%",
+        })
+    }
+}
+
 pub struct Limits {
     pub depth: u8,
     pub nodes: Option<u64>,
@@ -59,6 +77,7 @@ pub struct Limits {
 
 pub struct Iteration {
     pub depth: u8,
+    pub selectivity: Selectivity,
     /// False when a verified root move is reported from an interrupted iteration.
     pub complete: bool,
     pub seldepth: usize,
@@ -132,6 +151,7 @@ fn iterative_deepening<'a>(
     if best == Action::GameOver {
         report(Iteration {
             depth: 0,
+            selectivity: Selectivity::Exact,
             complete: true,
             seldepth: 0,
             score: terminal(board),
@@ -145,9 +165,15 @@ fn iterative_deepening<'a>(
     }
 
     let occupied = board.count();
-    let max_depth = search.limits.depth.min((64 - occupied) as u8);
+    let empties = (64 - occupied) as u8;
+    let max_depth = search.limits.depth.min(empties);
     // Standard XOT starts at 12 discs after eight placements.
     let opening_clock = rule == Rule::Othello && (12..=24).contains(&occupied);
+    let selectivity = if rule == Rule::Othello {
+        Selectivity::MultiProbCut95
+    } else {
+        Selectivity::Unspecified
+    };
     let mut scores = [None; 4];
     let mut stable_iterations = 0;
     for depth in 1..=max_depth {
@@ -174,6 +200,11 @@ fn iterative_deepening<'a>(
         scores[0] = Some(score);
         report(Iteration {
             depth,
+            selectivity: if complete && depth == empties {
+                Selectivity::Exact
+            } else {
+                selectivity
+            },
             complete,
             seldepth: search.seldepth,
             score,
@@ -996,7 +1027,8 @@ fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
 }
 
 fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> {
-    if !(MULTI_PROBCUT_MIN_DEPTH..=MULTI_PROBCUT_MAX_DEPTH).contains(&depth) {
+    // At these shallower nodes, limit the extra work to the four-ply check.
+    if depth != 8 && !(MULTI_PROBCUT_MIN_DEPTH..=MULTI_PROBCUT_MAX_DEPTH).contains(&depth) {
         return None;
     }
     // Same-parity 4–5 ply cutoffs fitted against full-width XOT search windows.
@@ -1546,6 +1578,17 @@ mod tests {
     }
 
     #[test]
+    fn multi_probcut_extends_to_depth_eight_with_phase_margins() {
+        for (empties, floor, margin) in [(44, 28, 48), (32, 64, 64), (24, 96, 96)] {
+            assert_eq!(multi_probcut_margin(empties, 8, floor - 1), None);
+            assert_eq!(multi_probcut_margin(empties, 8, floor), Some(margin));
+        }
+        for depth in [7, 9] {
+            assert_eq!(multi_probcut_margin(44, depth, 28), None);
+        }
+    }
+
+    #[test]
     fn probcut_probes_keep_their_bounds_shallow() {
         let board = Board::start();
         let position = Position::new(board, Color::Black, Rule::Othello);
@@ -2087,6 +2130,7 @@ mod tests {
         let info = final_result.unwrap();
         let best = Action::Play(Square::parse("e3").unwrap());
         assert!(info.complete);
+        assert_eq!(info.selectivity, Selectivity::MultiProbCut95);
         assert_eq!((info.depth, info.score), (ROOT_LMR_MIN_DEPTH, 46));
         assert_eq!(info.pv.first(), Some(&best));
         assert_eq!(action, Some(best));
@@ -2135,6 +2179,7 @@ mod tests {
                         -61_000
                     };
                     assert_eq!(iteration.score, score);
+                    assert_eq!(iteration.selectivity, Selectivity::Exact);
                     if rule == Rule::Othello {
                         assert_eq!((iteration.depth, iteration.seldepth), (1, 2));
                         assert_eq!(

@@ -13,7 +13,6 @@ use pentimento::tt::{MAX_HASH_MIB, TranspositionTable};
 
 const DEFAULT_DEPTH: u8 = 12;
 const DEFAULT_HASH_MIB: usize = 512;
-const UNTIMED_GO_BUDGET: Duration = Duration::from_secs(3);
 
 pub fn run(
     lines: impl Iterator<Item = io::Result<String>>,
@@ -52,7 +51,7 @@ pub fn run(
         .unwrap_or(default_threads);
     let mut session = Session {
         game: Game::default(),
-        depth: DEFAULT_DEPTH,
+        depth: None,
         hash_mib,
         threads,
         legacy,
@@ -70,7 +69,7 @@ pub fn run(
 
 struct Session {
     game: Game,
-    depth: u8,
+    depth: Option<u8>,
     hash_mib: usize,
     threads: usize,
     legacy: bool,
@@ -112,7 +111,7 @@ impl Session {
                 .ok_or("depth must be between 1 and 64")
                 .map(|depth| {
                     self.cancel();
-                    self.depth = depth;
+                    self.depth = Some(depth);
                 }),
             "move" => self.play(arg),
             "go" | "hint" => {
@@ -183,7 +182,7 @@ impl Drop for Session {
 
 fn think(
     game: Game,
-    depth: u8,
+    depth: Option<u8>,
     hash_mib: usize,
     threads: usize,
     hint: bool,
@@ -197,6 +196,7 @@ fn think(
         }
     };
     let (soft, hard) = if hint { (None, None) } else { game.budget() };
+    let depth = depth.unwrap_or(if hard.is_some() { 64 } else { DEFAULT_DEPTH });
     let board = game.board;
     if let Some(hard) = hard.filter(|time| *time >= Duration::from_millis(20))
         && 64 - board.count() <= solver::MAX_EMPTIES
@@ -208,21 +208,32 @@ fn think(
         let action = action_text(solution.action);
         let depth = 64 - board.count();
         emit(format_args!("nodestats {} {seconds:.3}", solution.nodes));
-        emit(format_args!("status depth {depth}@100%"));
+        emit(format_args!(
+            "status depth {depth}@{}",
+            search::Selectivity::Exact
+        ));
         emit(format_args!("=== {action}/{score:.2}/{seconds:.3}"));
         return;
     }
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let table = table.get_or_insert_with(|| {
-        TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
-            emit(format_args!(
-                "status could not allocate Hash {hash_mib} MiB"
-            ));
-            TranspositionTable::default()
+    let mut empty_table = TranspositionTable::default();
+    let table = if table.is_none()
+        && hard.is_some_and(|budget| {
+            budget.saturating_sub(start.elapsed()) < Duration::from_millis(25)
+        }) {
+        &mut empty_table
+    } else {
+        table.get_or_insert_with(|| {
+            TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
+                emit(format_args!(
+                    "status could not allocate Hash {hash_mib} MiB"
+                ));
+                TranspositionTable::default()
+            })
         })
-    });
+    };
     let elapsed = start.elapsed();
     let mut score = None;
     let action = search::search_with_threads(
@@ -243,16 +254,12 @@ fn think(
             let eval = in_discs(iteration.score);
             score = Some(eval);
             let depth = iteration.depth;
-            let confidence = if iteration.action == Action::GameOver {
-                "100"
-            } else {
-                "?"
-            };
+            let selectivity = iteration.selectivity;
             if iteration.complete {
-                emit(format_args!("status depth {depth}@{confidence}%"));
+                emit(format_args!("status depth {depth}@{selectivity}"));
             } else {
                 emit(format_args!(
-                    "status verified root move at depth {depth}@{confidence}%"
+                    "status verified root move at depth {depth}@{selectivity}"
                 ));
             }
             if hint && iteration.action != Action::GameOver {
@@ -373,9 +380,13 @@ impl Game {
                     game.board =
                         Board::from_diagram(cells, game.side).ok_or("invalid GGF board")?;
                 }
-                "TI" => game.clocks = [Clock::parse(value)?; 2],
-                "TB" => game.clocks[Color::Black as usize] = Clock::parse(value)?,
-                "TW" => game.clocks[Color::White as usize] = Clock::parse(value)?,
+                "TI" => {
+                    let clock = Clock::parse(value)?;
+                    let timed = !clock.remaining.is_zero() || !clock.increment.is_zero();
+                    game.clocks = [timed.then_some(clock); 2];
+                }
+                "TB" => game.clocks[Color::Black as usize] = Some(Clock::parse(value)?),
+                "TW" => game.clocks[Color::White as usize] = Some(Clock::parse(value)?),
                 "B" | "W" => {
                     if Color::parse(tag) != Some(game.side) {
                         return Err("GGF move color does not match the side to move");
@@ -420,7 +431,7 @@ impl Game {
 
     fn budget(self) -> (Option<Duration>, Option<Duration>) {
         let Some(clock) = self.clocks[self.side as usize] else {
-            return (None, Some(UNTIMED_GO_BUDGET));
+            return (None, None);
         };
         let moves_left = (64 - self.board.count()).div_ceil(2).max(1);
         let available = clock.remaining.saturating_sub(Duration::from_millis(25));
@@ -439,7 +450,7 @@ struct Clock {
 }
 
 impl Clock {
-    fn parse(text: &str) -> Result<Option<Self>, &'static str> {
+    fn parse(text: &str) -> Result<Self, &'static str> {
         let mut parts = text.split('/');
         let remaining = parse_time(parts.next().unwrap_or_default())?;
         let increment = parts
@@ -448,12 +459,10 @@ impl Clock {
             .map(parse_time)
             .transpose()?
             .unwrap_or_default();
-        Ok(
-            (!remaining.is_zero() || !increment.is_zero()).then_some(Self {
-                remaining,
-                increment,
-            }),
-        )
+        Ok(Self {
+            remaining,
+            increment,
+        })
     }
 }
 
@@ -494,7 +503,7 @@ mod tests {
         let diagram = format!("*O-{}", "*".repeat(61));
         let ggf = format!("(;GM[Othello]PC[FlipSight]TI[0:00]TY[8]BO[8 {diagram} O];)");
         let mut game = Game::parse(&ggf).unwrap();
-        assert_eq!(game.budget(), (None, Some(Duration::from_secs(3))));
+        assert_eq!(game.budget(), (None, None));
         assert_eq!(game.side, Color::White);
         assert!(game.board.can_pass());
         game.play("PA").unwrap();
@@ -505,5 +514,28 @@ mod tests {
         assert_eq!(game.board.count(), 64);
         assert!(Game::parse("(;GM[Othello]TY[10];)").is_err());
         assert!(Game::parse("(;GM[Othello]TY[8]BO[8 - *];)").is_err());
+    }
+
+    #[test]
+    fn ggf_snapshot_budgets_each_turn_from_its_own_game_clock() {
+        let game = Game::parse("(;GM[Othello]TB[180.025]TW[1.025];)").unwrap();
+        assert_eq!(
+            game.budget(),
+            (Some(Duration::from_secs(6)), Some(Duration::from_secs(12)))
+        );
+        let mut game = game;
+        game.play("D3//1").unwrap();
+        assert_eq!(
+            game.budget(),
+            (
+                Some(Duration::from_secs(1) / 30),
+                Some(Duration::from_secs(1) / 15)
+            )
+        );
+        let exhausted = Game::parse("(;GM[Othello]TB[0]TW[180];)").unwrap();
+        assert_eq!(
+            exhausted.budget(),
+            (Some(Duration::ZERO), Some(Duration::ZERO))
+        );
     }
 }

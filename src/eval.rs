@@ -131,24 +131,39 @@ fn handcrafted(
     use std::arch::aarch64::*;
 
     #[inline]
-    fn count_differences(ours: &[u64; 2], theirs: &[u64; 2]) -> int32x2_t {
+    fn byte_differences(ours: &[u64; 2], theirs: &[u64; 2]) -> int8x16_t {
         // The slices contain both lanes. Each byte difference fits in -8..=8.
         unsafe {
             let ours = vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(ours.as_ptr())));
             let theirs = vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(theirs.as_ptr())));
-            let bytes = vreinterpretq_s8_u8(vsubq_u8(ours, theirs));
-            vmovn_s64(vpaddlq_s32(vpaddlq_s16(vpaddlq_s8(bytes))))
+            vreinterpretq_s8_u8(vsubq_u8(ours, theirs))
         }
     }
 
     let (ours, theirs) = feature_masks(board, moves, opponent_moves, empties);
     let (ours, _) = ours.as_chunks::<2>();
     let (theirs, _) = theirs.as_chunks::<2>();
-    let counts = |pair| count_differences(&ours[pair], &theirs[pair]);
+    let bytes = |pair| byte_differences(&ours[pair], &theirs[pair]);
     // NEON is enabled and the weight array contains two full vectors.
     unsafe {
-        let low = vcombine_s32(counts(0), counts(1));
-        let high = vcombine_s32(counts(2), counts(3));
+        #[cfg(all(target_feature = "dotprod", target_endian = "little"))]
+        let (low, high) = {
+            let ones = vdupq_n_s8(1);
+            let zero = vdupq_n_s32(0);
+            let a = vdotq_s32(zero, bytes(0), ones);
+            let b = vdotq_s32(zero, bytes(1), ones);
+            let c = vdotq_s32(zero, bytes(2), ones);
+            let d = vdotq_s32(zero, bytes(3), ones);
+            (vpaddq_s32(a, b), vpaddq_s32(c, d))
+        };
+        #[cfg(not(all(target_feature = "dotprod", target_endian = "little")))]
+        let (low, high) = {
+            let counts = |pair| vmovn_s64(vpaddlq_s32(vpaddlq_s16(vpaddlq_s8(bytes(pair)))));
+            (
+                vcombine_s32(counts(0), counts(1)),
+                vcombine_s32(counts(2), counts(3)),
+            )
+        };
         let low = vmulq_s32(low, vld1q_s32(weights.as_ptr()));
         let high = vmulq_s32(high, vld1q_s32(weights[4..].as_ptr()));
         vaddvq_s32(vaddq_s32(low, high))

@@ -209,6 +209,12 @@ fn opening_soft_time(budget: Duration, stable_iterations: u8) -> Duration {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn deadline_reached(start: Instant, limit: Duration) -> bool {
+    start.elapsed() >= limit
+}
+
 fn aspiration_window(depth: u8, scores: [Option<i32>; 4]) -> [i32; 2] {
     let [previous, same_parity, _, older_same_parity] = scores;
     if depth < ASPIRATION_MIN_DEPTH || previous.is_some_and(|score| score.abs() >= TERMINAL_UNIT) {
@@ -330,7 +336,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
     fn expired(&self) -> bool {
         self.limits
             .time
-            .is_some_and(|limit| self.start.elapsed() >= limit)
+            .is_some_and(|limit| deadline_reached(self.start, limit))
     }
 
     #[inline]
@@ -843,10 +849,8 @@ impl<'a, T: SearchTable> Search<'a, T> {
             let child_depth = depth - 1 + u8::from(singular == Some(square));
             let value =
                 self.search_child(child, child_depth, ply + 1, alpha, beta, score == -INF)?;
-            if value > score {
-                score = value;
-                best = square;
-            }
+            best = if value > score { square } else { best };
+            score = score.max(value);
             if pv_node && alpha < value && value < beta {
                 self.set_pv(ply, Action::Play(square));
             }

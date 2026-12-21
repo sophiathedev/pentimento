@@ -1,5 +1,8 @@
 use crate::board::Board;
 
+#[cfg(all(target_arch = "x86_64", feature = "fast-pext"))]
+mod bmi2;
+
 pub const PHASES: usize = 4;
 pub const MODEL_PHASES: usize = 8;
 pub const STATES: usize = 3usize.pow(8);
@@ -11,6 +14,14 @@ pub const CORNER_2X5_STATES: usize = 9 * STATES;
 pub const FEATURES: usize = 16;
 // Signed byte tables from fit_patterns 20000 15213 8, ordered by phase, family and ternary ID.
 const LEGACY_WEIGHTS: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
+const _: () = {
+    let mut phase = 0;
+    while phase < PHASES {
+        let offset = phase * LEGACY_WEIGHTS_PER_PHASE;
+        assert!(LEGACY_WEIGHTS[offset] == 0 && LEGACY_WEIGHTS[offset + STATES] == 0);
+        phase += 1;
+    }
+};
 // Eight buckets fitted from 8,500 XOT openings with seed 35190 and the depth-6 v2 teacher.
 const WEIGHTS: &[u8; MODEL_PHASES * WEIGHTS_PER_PHASE] = include_bytes!("patterns-phase8.bin");
 // Edge + X-square tables fitted on 9,500 XOT openings, seed 43817, depth-7 teacher.
@@ -281,43 +292,50 @@ pub fn indices(board: Board) -> [u16; FEATURES] {
 pub(crate) fn evaluate(board: Board, empties: u32) -> i32 {
     let weights = &MODEL_WEIGHTS[model_phase(empties)];
     let (player, opponent) = board.bitboards();
-    model_band::<true>(weights, player as u32, opponent as u32)
+    let rows = model_band::<true>(weights, player as u32, opponent as u32)
         + model_band::<true>(
             weights,
             player.swap_bytes() as u32,
             opponent.swap_bytes() as u32,
-        )
-        + model_band::<false>(
-            weights,
-            files::<0, 1, 2, true>(player),
-            files::<0, 1, 2, true>(opponent),
-        )
-        + model_band::<false>(
-            weights,
-            files::<7, 6, 5, true>(player),
-            files::<7, 6, 5, true>(opponent),
-        )
+        );
+    let [(left, other_left), (right, other_right)] = file_bands::<true>(player, opponent);
+    let columns = model_band::<false>(weights, left, other_left)
+        + model_band::<false>(weights, right, other_right);
+    rows + columns
 }
 
 pub(crate) fn evaluate_ordering(board: Board, empties: u32) -> i32 {
     let weights = &LEGACY_WEIGHTS.as_chunks::<LEGACY_WEIGHTS_PER_PHASE>().0[phase(empties)];
     let (player, opponent) = board.bitboards();
-    legacy_band(weights, player as u16, opponent as u16)
+    let rows = legacy_band(weights, player as u16, opponent as u16)
         + legacy_band(
             weights,
             player.swap_bytes() as u16,
             opponent.swap_bytes() as u16,
-        )
-        + legacy_band(
-            weights,
-            files::<0, 1, 2, false>(player) as u16,
-            files::<0, 1, 2, false>(opponent) as u16,
-        )
-        + legacy_band(
-            weights,
-            files::<7, 6, 5, false>(player) as u16,
-            files::<7, 6, 5, false>(opponent) as u16,
-        )
+        );
+    let [(left, other_left), (right, other_right)] = file_bands::<false>(player, opponent);
+    let columns = legacy_band(weights, left as u16, other_left as u16)
+        + legacy_band(weights, right as u16, other_right as u16);
+    rows + columns
+}
+
+#[inline]
+fn file_bands<const MODEL: bool>(player: u64, opponent: u64) -> [(u32, u32); 2] {
+    #[cfg(all(target_arch = "x86_64", feature = "fast-pext"))]
+    if bmi2::available() {
+        // SAFETY: The dispatch checks hardware BMI2 before selecting this backend.
+        return unsafe { bmi2::file_bands::<MODEL>(player, opponent) };
+    }
+    [
+        (
+            files::<0, 1, 2, MODEL>(player),
+            files::<0, 1, 2, MODEL>(opponent),
+        ),
+        (
+            files::<7, 6, 5, MODEL>(player),
+            files::<7, 6, 5, MODEL>(opponent),
+        ),
+    ]
 }
 
 fn files<const OUTER: u32, const INNER: u32, const THIRD: u32, const MODEL: bool>(
@@ -343,13 +361,13 @@ fn model_band<const CORNER3: bool>(weights: &ModelPhase, player: u32, opponent: 
         + 2 * MODEL_ROWS[1][(opponent >> 8) as u8 as usize];
     let ids = near + (far & ((1 << INNER_LINE_SHIFT) - 1));
     let line = ((far >> INNER_LINE_SHIFT) & FIELD_MASK) as usize;
-    let mut score = i32::from(weights[CORNERS_OFFSET + ids as u16 as usize] as i8)
-        + i32::from(weights[CORNERS_OFFSET + (ids >> 16) as u16 as usize] as i8)
-        + i32::from(weights[(ids >> 32) as u16 as usize] as i8)
+    let corners = i32::from(weights[CORNERS_OFFSET + ids as u16 as usize] as i8)
+        + i32::from(weights[CORNERS_OFFSET + (ids >> 16) as u16 as usize] as i8);
+    let edge_and_inner = i32::from(weights[(ids >> 32) as u16 as usize] as i8)
         + i32::from(weights[INNER_OFFSET + line] as i8);
     let player_third = (player >> 16) as u8;
     let opponent_third = (opponent >> 16) as u8;
-    let third_line = if CORNER3 {
+    let (corners3, third_line) = if CORNER3 {
         // Widen the two 3×3 fields after combining the first two rows.
         let first_two = (near >> MODEL_CORNER_SHIFT) + 27 * (far >> MODEL_CORNER_SHIFT);
         let first_two = (first_two & MODEL_CORNER_MASK)
@@ -358,20 +376,18 @@ fn model_band<const CORNER3: bool>(weights: &ModelPhase, player: u32, opponent: 
         let ids = first_two + 729 * ((third >> CORNER_SHIFT) & CORNER_ROW_MASK);
         let left = (ids & CORNER_FIELD_MASK) as usize;
         let right = ((ids >> CORNER_FIELD_BITS) & CORNER_FIELD_MASK) as usize;
-        score += i32::from(weights[CORNERS3_OFFSET + left] as i8)
+        let score = i32::from(weights[CORNERS3_OFFSET + left] as i8)
             + i32::from(weights[CORNERS3_OFFSET + right] as i8);
-        (third & FIELD_MASK) as usize
+        (score, (third & FIELD_MASK) as usize)
     } else {
-        usize::from(encode(player_third, opponent_third))
+        (0, usize::from(encode(player_third, opponent_third)))
     };
-    score + i32::from(weights[THIRD_OFFSET + (third_line & FIELD_MASK as usize)] as i8)
+    let third = i32::from(weights[THIRD_OFFSET + (third_line & FIELD_MASK as usize)] as i8);
+    (corners + edge_and_inner) + (corners3 + third)
 }
 
 #[inline]
 fn legacy_band(weights: &[u8; LEGACY_WEIGHTS_PER_PHASE], player: u16, opponent: u16) -> i32 {
-    if player | opponent == 0 {
-        return 0;
-    }
     let near = row_trits(player as u8, opponent as u8);
     let far = row_trits((player >> 8) as u8, (opponent >> 8) as u8);
     let ids = (near >> FIELD_BITS) + NIBBLE_STATES * (far >> FIELD_BITS);

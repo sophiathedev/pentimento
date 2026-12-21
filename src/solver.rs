@@ -135,16 +135,20 @@ impl Entry {
     }
 
     fn merge(&mut self, score: i8, best: Square, alpha: i8, beta: i8) {
-        if score < beta {
-            self.upper = self.upper.min(score);
-        }
-        if score > alpha && score >= self.lower {
-            self.lower = score;
-            self.best = Self::encode(best);
-        } else if self.lower == -INF {
-            // An upper bound can suggest an ordering move until a witness is available.
-            self.best = Self::encode(best);
-        }
+        let raises_lower = (score > alpha) & (score >= self.lower);
+        // An upper bound can suggest an ordering move until a witness is available.
+        let update_move = raises_lower | (self.lower == -INF);
+        self.best = if update_move {
+            Self::encode(best)
+        } else {
+            self.best
+        };
+        self.lower = if raises_lower { score } else { self.lower };
+        self.upper = if score < beta {
+            self.upper.min(score)
+        } else {
+            self.upper
+        };
         debug_assert!(self.lower <= self.upper);
     }
 }

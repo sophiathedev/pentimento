@@ -17,6 +17,8 @@ const FLIPS: [u64; 64] = flip_keys();
 const TURN: u64 = KEYS[128];
 const REVERSI: u64 = KEYS[129];
 const STATIC_LEAVES: u64 = KEYS[130];
+// Legal placements cannot cover the entire board.
+const UNKNOWN_MOVES: u64 = u64::MAX;
 
 /// Zobrist key used by search for a position under the selected rule.
 pub fn zobrist_key(board: Board, side: Color, rule: Rule) -> u64 {
@@ -29,6 +31,7 @@ pub(crate) struct Position {
     pub quiescence: bool,
     pub previous_square: Option<u8>,
     key: u64,
+    moves: u64,
     pub side: Color,
 }
 
@@ -49,6 +52,7 @@ impl Position {
         Self {
             board,
             key,
+            moves: UNKNOWN_MOVES,
             side,
             quiescence: rule == Rule::Othello,
             previous_square: None,
@@ -68,8 +72,27 @@ impl Position {
     }
 
     #[inline]
+    pub(crate) fn moves(self) -> u64 {
+        if self.moves == UNKNOWN_MOVES {
+            self.board.moves()
+        } else {
+            self.moves
+        }
+    }
+
+    #[inline]
     pub(crate) fn play(self, square: Square, keyed: bool) -> Self {
-        let flipped = self.board.flips(square);
+        self.play_flipped(square, self.board.flips(square), UNKNOWN_MOVES, keyed)
+    }
+
+    #[inline]
+    pub(crate) fn play_flipped(
+        self,
+        square: Square,
+        flipped: u64,
+        replies: u64,
+        keyed: bool,
+    ) -> Self {
         let mut key = 0;
         if keyed {
             key = self.key ^ TURN ^ KEYS[color_offset(self.side) + square.index()];
@@ -80,6 +103,7 @@ impl Position {
         Self {
             board: self.board.play_flipped(square, flipped),
             key,
+            moves: replies,
             side: self.side.other(),
             quiescence: self.quiescence,
             previous_square: Some(square.index() as u8),
@@ -90,6 +114,7 @@ impl Position {
         Self {
             board: self.board.passed(),
             key: self.key ^ TURN,
+            moves: UNKNOWN_MOVES,
             side: self.side.other(),
             quiescence: self.quiescence,
             previous_square: None,

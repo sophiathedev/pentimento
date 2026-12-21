@@ -17,6 +17,7 @@ const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 56;
 const ASPIRATION_LATEST_MARGIN: i32 = 40;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
+const MOBILITY_CACHE_CAPACITY: usize = 16;
 const CORNER_REPLY_PENALTY: u32 = 2;
 const SHALLOW_ORDER_MIN_DEPTH: u8 = 7;
 const SHALLOW_ORDER_MIN_MOVES: u32 = 7;
@@ -464,11 +465,12 @@ impl<'a, T: SearchTable> Search<'a, T> {
         let mut score = -INF;
         let mut best = previous;
         let mut skipped = false;
-        for (index, square) in
+        for (index, mv) in
             root_order(position.board, moves, previous, depth, &self.root_effort).enumerate()
         {
+            let square = mv.square;
             let before = self.nodes;
-            let value = self.root_move(root, square, index, alpha)?;
+            let value = self.root_move(root, mv, index, alpha)?;
             effort[square.index()] += self.nodes - before;
             let Some(value) = value else {
                 skipped = true;
@@ -501,7 +503,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
     fn root_move(
         &mut self,
         root: Root,
-        square: Square,
+        mv: OrderedMove,
         index: usize,
         alpha: i32,
     ) -> Option<Option<i32>> {
@@ -512,7 +514,8 @@ impl<'a, T: SearchTable> Search<'a, T> {
             window: [original_alpha, beta],
             ..
         } = root;
-        let child = position.play(square, depth > 2);
+        let square = mv.square;
+        let child = mv.play(position, depth > 2);
         if !T::SHARED && depth >= TT_PREFETCH_MIN_DEPTH {
             self.table.prefetch(child);
         }
@@ -701,7 +704,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
         }
 
         let board = position.board;
-        let moves = board.moves();
+        let moves = position.moves();
         if moves == 0 {
             let passed = board.passed();
             if self.rule == Rule::Othello && passed.has_moves() {
@@ -842,10 +845,11 @@ impl<'a, T: SearchTable> Search<'a, T> {
             };
         let replies = previous.map_or(0, |previous| self.continuation.replies[previous]);
         let mut tried = 0;
-        for (index, square) in
+        for (index, mv) in
             ordered(board, moves, preferred, depth, (replies, full_depth)).enumerate()
         {
-            let child = position.play(square, depth > 2);
+            let square = mv.square;
+            let child = mv.play(position, depth > 2);
             if !T::SHARED && depth >= TT_PREFETCH_MIN_DEPTH {
                 self.table.prefetch(child);
             }
@@ -926,8 +930,8 @@ impl<'a, T: SearchTable> Search<'a, T> {
     ) -> Option<bool> {
         // Search the children directly so the excluded node never probes or stores its TT bound.
         let child_depth = depth - 1;
-        for square in ordered(position.board, alternatives, None, depth, (0, 0)) {
-            let child = position.play(square, child_depth >= 2);
+        for mv in ordered(position.board, alternatives, None, depth, (0, 0)) {
+            let child = mv.play(position, child_depth >= 2);
             let score = -self.negamax(child, child_depth, ply + 1, -threshold, 1 - threshold)?;
             if score >= threshold {
                 return Some(false);
@@ -959,13 +963,13 @@ impl<'a, T: SearchTable> Search<'a, T> {
             rank_by_mobility(position.board, moves, None).take(SHALLOW_ORDER_CANDIDATES);
         let mut best = None;
         let mut score = -INF;
-        for square in candidates {
-            let child = position.play(square, false).without_quiescence();
+        for mv in candidates {
+            let child = mv.play(position, false).without_quiescence();
             // A candidate only needs to prove it beats the current ordering score.
             let value = -self.negamax(child, 1, ply + 1, -INF, -score)?;
             if value > score {
                 score = value;
-                best = Some(square);
+                best = Some(mv.square);
             }
         }
         best
@@ -1060,13 +1064,40 @@ fn late_move_reduction(depth: u8, index: usize, adaptive: bool) -> u8 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OrderedMove {
+    flipped: u64,
+    replies: u64,
+    square: Square,
+}
+
+impl OrderedMove {
+    fn unranked(square: Square) -> Self {
+        Self {
+            flipped: 0,
+            replies: 0,
+            square,
+        }
+    }
+
+    #[inline]
+    fn play(self, parent: Position, keyed: bool) -> Position {
+        // A legal placement always flips at least one disc.
+        if self.flipped == 0 {
+            parent.play(self.square, keyed)
+        } else {
+            parent.play_flipped(self.square, self.flipped, self.replies, keyed)
+        }
+    }
+}
+
 fn ordered(
     board: Board,
     moves: u64,
     preferred: Option<Square>,
     depth: u8,
     continuation: (u64, usize),
-) -> impl Iterator<Item = Square> {
+) -> impl Iterator<Item = OrderedMove> {
     let (replies, full_depth) = continuation;
     let mut first = preferred.map_or(0, Square::bit) & moves;
     let corners = moves & CORNERS & !first;
@@ -1085,15 +1116,21 @@ fn ordered(
     } else {
         None
     };
-    // Defer mobility scoring in case the preferred move or a corner cuts off.
-    squares(first)
-        .chain(squares(corners))
-        .chain(squares(if rank { 0 } else { rest }))
-        .chain(
-            std::iter::once_with(move || rank.then(|| rank_by_mobility(board, rest, promotion)))
-                .flatten()
-                .flatten(),
-        )
+    let mut prefix = squares(first).chain(squares(corners));
+    let mut tail = squares(rest);
+    let mut ranked = None;
+    std::iter::from_fn(move || {
+        // Defer mobility scoring in case the preferred move or a corner cuts off.
+        if let Some(square) = prefix.next() {
+            Some(OrderedMove::unranked(square))
+        } else if rank {
+            ranked
+                .get_or_insert_with(|| rank_by_mobility(board, rest, promotion))
+                .next()
+        } else {
+            tail.next().map(OrderedMove::unranked)
+        }
+    })
 }
 
 fn root_order(
@@ -1102,7 +1139,7 @@ fn root_order(
     previous: Square,
     depth: u8,
     effort: &[u64; 64],
-) -> impl Iterator<Item = Square> + use<> {
+) -> impl Iterator<Item = OrderedMove> + use<> {
     let first = moves & previous.bit();
     let corners = moves & CORNERS & !first;
     let mut remaining = moves & !(first | corners);
@@ -1127,6 +1164,7 @@ fn root_order(
                 .take(count)
                 .map(|(_, index)| Square::from_index(index as u8)),
         )
+        .map(OrderedMove::unranked)
         .chain(ordered(board, remaining, None, depth, (0, 0)))
 }
 
@@ -1134,24 +1172,35 @@ fn rank_by_mobility(
     board: Board,
     moves: u64,
     promotion: Option<(u64, usize)>,
-) -> impl Iterator<Item = Square> {
-    let mut ranked = [(0, 0, 0); 64];
+) -> impl Iterator<Item = OrderedMove> {
+    let mut ranked = [(0, 0, 0, 0); 64];
+    // Keep the per-node buffer small even on positions with many legal moves.
+    let mut children = [(0, 0); MOBILITY_CACHE_CAPACITY];
     let len = moves.count_ones() as usize;
-    for (entry, square) in ranked.iter_mut().zip(squares(moves)) {
-        let child = board.play(square);
+    for (index, (entry, square)) in ranked.iter_mut().zip(squares(moves)).enumerate() {
+        let flipped = board.flips(square);
+        let child = board.play_flipped(square, flipped);
         let replies = child.moves();
         let mobility =
             replies.count_ones() + CORNER_REPLY_PENALTY * (replies & CORNERS).count_ones();
         let (player, opponent) = child.bitboards();
         // In the child, opponent holds the discs of the side that just moved.
         let potential = (!(player | opponent) & neighbors(opponent)).count_ones();
-        *entry = (mobility as u8, potential as u8, square.index() as u8);
+        if let Some(child) = children.get_mut(index) {
+            *child = (flipped, replies);
+        }
+        *entry = (
+            mobility as u8,
+            potential as u8,
+            square.index() as u8,
+            index as u8,
+        );
     }
     ranked[..len].sort_unstable();
     if let Some((replies, slots)) = promotion
         && let Some(index) = ranked[..len.min(slots)]
             .iter()
-            .position(|&(_, _, index)| replies & (1 << index) != 0)
+            .position(|&(_, _, square, _)| replies & (1 << square) != 0)
     {
         // Only promote a move already scheduled for an unreduced search.
         ranked[..=index].rotate_right(1);
@@ -1159,7 +1208,18 @@ fn rank_by_mobility(
     ranked
         .into_iter()
         .take(len)
-        .map(|(_, _, square)| Square::from_index(square))
+        .map(move |(_, _, square, index)| {
+            let square = Square::from_index(square);
+            if let Some(&(flipped, replies)) = children.get(usize::from(index)) {
+                OrderedMove {
+                    flipped,
+                    replies,
+                    square,
+                }
+            } else {
+                OrderedMove::unranked(square)
+            }
+        })
 }
 
 fn terminal(board: Board) -> i32 {
@@ -1255,11 +1315,15 @@ mod tests {
         assert_ne!(previous.bit() & moves, 0);
         let depth = 4;
         let mut effort = [0; 64];
-        let initial: Vec<_> = ordered(board, moves, Some(previous), depth, (0, 0)).collect();
+        let initial: Vec<_> = ordered(board, moves, Some(previous), depth, (0, 0))
+            .map(|mv| mv.square)
+            .collect();
         let late = *initial.last().unwrap();
         assert_eq!(late.bit() & CORNERS, 0);
         effort[late.index()] = 1_000;
-        let ranked: Vec<_> = root_order(board, moves, previous, depth, &effort).collect();
+        let ranked: Vec<_> = root_order(board, moves, previous, depth, &effort)
+            .map(|mv| mv.square)
+            .collect();
         let prefix = 1 + (moves & CORNERS).count_ones() as usize;
         assert_eq!(ranked[..prefix], initial[..prefix]);
         assert_eq!(ranked[prefix], late);
@@ -1279,6 +1343,7 @@ mod tests {
             MOBILITY_ORDER_MIN_DEPTH,
             (0, 0),
         )
+        .map(|mv| mv.square)
         .collect();
         assert_eq!(ranked[0], preferred);
         assert_eq!(ranked.len(), moves.count_ones() as usize);
@@ -1299,19 +1364,19 @@ mod tests {
     fn continuation_changes_only_the_order_of_full_depth_moves() {
         let board = Board::start();
         let moves = board.moves();
-        let baseline: Vec<_> = ordered(board, moves, None, 6, (0, 0)).collect();
+        let baseline: Vec<_> = ordered(board, moves, None, 6, (0, 0))
+            .map(|mv| mv.square)
+            .collect();
         let mut history = ContinuationHistory::new();
         history.record_cutoff(0, baseline[1], 6, 0);
         assert!(
-            ordered(board, moves, None, 6, (history.replies[0], LMR_FIRST_MOVE)).eq([
-                baseline[1],
-                baseline[0],
-                baseline[2],
-                baseline[3]
-            ])
+            ordered(board, moves, None, 6, (history.replies[0], LMR_FIRST_MOVE))
+                .map(|mv| mv.square)
+                .eq([baseline[1], baseline[0], baseline[2], baseline[3]])
         );
         assert!(
             ordered(board, moves, None, 6, (baseline[3].bit(), LMR_FIRST_MOVE))
+                .map(|mv| mv.square)
                 .eq(baseline.iter().copied())
         );
         assert!(
@@ -1322,14 +1387,14 @@ mod tests {
                 6,
                 (baseline[2].bit(), LMR_FIRST_MOVE)
             )
+            .map(|mv| mv.square)
             .eq([baseline[0], baseline[2], baseline[1], baseline[3]])
         );
-        assert!(ordered(board, moves, None, 4, (baseline[3].bit(), 6)).eq([
-            baseline[3],
-            baseline[0],
-            baseline[1],
-            baseline[2]
-        ]));
+        assert!(
+            ordered(board, moves, None, 4, (baseline[3].bit(), 6))
+                .map(|mv| mv.square)
+                .eq([baseline[3], baseline[0], baseline[1], baseline[2]])
+        );
     }
 
     #[test]
@@ -1348,7 +1413,11 @@ mod tests {
         assert_eq!(risky_replies.count_ones() + 1, safe_replies.count_ones());
         assert_ne!(risky_replies & CORNERS, 0);
         assert_eq!(safe_replies & CORNERS, 0);
-        assert!(rank_by_mobility(board, moves, None).eq([safe, risky]));
+        assert!(
+            rank_by_mobility(board, moves, None)
+                .map(|mv| mv.square)
+                .eq([safe, risky])
+        );
 
         let fewer_targets = Square::parse("g3").unwrap();
         let moves = risky.bit() | fewer_targets.bit();
@@ -1359,7 +1428,44 @@ mod tests {
             risky_replies.count_ones()
                 + CORNER_REPLY_PENALTY * (risky_replies & CORNERS).count_ones()
         );
-        assert!(rank_by_mobility(board, moves, None).eq([fewer_targets, risky]));
+        assert!(
+            rank_by_mobility(board, moves, None)
+                .map(|mv| mv.square)
+                .eq([fewer_targets, risky])
+        );
+    }
+
+    #[test]
+    fn ranked_move_keeps_the_child_key_and_replies() {
+        let terminal_move = Board::from_diagram(
+            "XO--------------------------------------------------------------",
+            Color::Black,
+        )
+        .unwrap();
+        let many_moves = Board::from_diagram(
+            "---O--O--OXOO-O-XXXXXXO--XOOXO----XOOO----XO-O----O--O---O---O--",
+            Color::Black,
+        )
+        .unwrap();
+        assert!(many_moves.moves().count_ones() as usize > MOBILITY_CACHE_CAPACITY);
+        for board in [Board::start(), terminal_move, many_moves] {
+            let position = Position::new(board, Color::Black, Rule::Othello);
+            let mut table = TranspositionTable::new(1).unwrap();
+            let mut cached = 0;
+            for mv in rank_by_mobility(board, board.moves(), None) {
+                cached += usize::from(mv.flipped != 0);
+                let child = mv.play(position, true);
+                let expected = position.play(mv.square, true);
+                assert_eq!(child.board, expected.board);
+                assert_eq!(child.moves(), expected.board.moves());
+                table.store(expected, 2, 13, mv.square, Bound::Exact);
+                assert_eq!(table.get(child).unwrap().score, 13);
+            }
+            assert_eq!(
+                cached,
+                (board.moves().count_ones() as usize).min(MOBILITY_CACHE_CAPACITY)
+            );
+        }
     }
 
     #[test]
@@ -1374,6 +1480,7 @@ mod tests {
         assert_eq!(moves & CORNERS, 0);
         let ranked: Vec<_> = rank_by_mobility(board, moves, None)
             .take(SHALLOW_ORDER_CANDIDATES)
+            .map(|mv| mv.square)
             .collect();
         let selected = ranked
             .iter()

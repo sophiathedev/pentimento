@@ -77,12 +77,12 @@ fn split_root(
     let first = ordered.next().unwrap();
     let before = search.nodes;
     let first_score = search.root_move(root, first, 0, alpha)?.unwrap();
-    effort[first.index()] += search.nodes - before;
+    effort[first.square.index()] += search.nodes - before;
     if first_score >= beta {
-        return Some((first_score, Action::Play(first)));
+        return Some((first_score, Action::Play(first.square)));
     }
     if first_score > alpha {
-        search.set_pv(0, Action::Play(first));
+        search.set_pv(0, Action::Play(first.square));
     }
 
     // Establish alpha with the eldest child before making any siblings available.
@@ -178,7 +178,7 @@ fn split_root(
         }
     }
     if let Some((score, index)) = cutoff {
-        return Some((score, Action::Play(remaining[index - 1])));
+        return Some((score, Action::Play(remaining[index - 1].square)));
     }
     if let Some((score, index)) = exact.filter(|&(_, index)| index != 0) {
         let best = work
@@ -199,9 +199,9 @@ fn split_root(
     let (score, index) =
         exact.unwrap_or_else(|| (if skipped { upper.0.max(alpha) } else { upper.0 }, upper.1));
     let square = if index == 0 {
-        first
+        first.square
     } else {
-        remaining[index - 1]
+        remaining[index - 1].square
     };
     Some((score, Action::Play(square)))
 }
@@ -209,19 +209,19 @@ fn split_root(
 fn search_siblings<T: SearchTable>(
     mut search: Search<'_, T>,
     root: Root,
-    remaining: &[Square],
+    remaining: &[OrderedMove],
     split: &Split,
 ) -> Work {
     let mut work = Work::default();
     while !split.cutoff.load(Ordering::Relaxed) {
         let offset = split.next.fetch_add(1, Ordering::Relaxed);
-        let Some(&square) = remaining.get(offset) else {
+        let Some(&mv) = remaining.get(offset) else {
             break;
         };
         let index = offset + 1;
         let alpha = split.alpha.load(Ordering::Relaxed);
         let before = search.nodes;
-        let Some(score) = search.root_move(root, square, index, alpha) else {
+        let Some(score) = search.root_move(root, mv, index, alpha) else {
             work.interrupted = true;
             break;
         };
@@ -237,7 +237,7 @@ fn search_siblings<T: SearchTable>(
         }
         work.siblings.push(Sibling {
             index,
-            square,
+            square: mv.square,
             nodes: search.nodes - before,
             score,
             pv,
@@ -335,7 +335,9 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut table = TranspositionTable::default();
         let mut serial = Search::new(Rule::Othello, limits(), &stop, &mut table);
-        serial.root_move(root, previous, 0, -INF).unwrap();
+        serial
+            .root_move(root, OrderedMove::unranked(previous), 0, -INF)
+            .unwrap();
         let max_nodes = serial.nodes + 8;
         let mut parallel = Search::new(Rule::Othello, limits(), &stop, &mut table);
         parallel.limits.nodes = Some(max_nodes);

@@ -37,6 +37,7 @@ const PV_LMR_MARGIN: i32 = 28;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
+const MULTI_PROBCUT_MAX_DEPTH: u8 = 13;
 const ETC_MIN_DEPTH: u8 = 7;
 const SINGULAR_MIN_DEPTH: u8 = 8;
 const SINGULAR_MAX_PLY: usize = 2;
@@ -706,7 +707,23 @@ impl<'a, T: SearchTable> Search<'a, T> {
                         return Some(beta);
                     }
                     let verify_depth = probe_depth + 2;
-                    if depth >= MULTI_PROBCUT_MIN_DEPTH
+                    // Prefer recent full-depth TT evidence over the shallow estimate.
+                    if self.rule == Rule::Othello
+                        && let Some(margin) = multi_probcut_margin(empties, depth, probe - beta)
+                        && entry.is_none_or(|hit| hit.depth <= depth - 2)
+                    {
+                        let verify_beta = beta + margin;
+                        if self.negamax(
+                            probe_position,
+                            verify_depth,
+                            ply,
+                            verify_beta - 1,
+                            verify_beta,
+                        )? >= verify_beta
+                        {
+                            return Some(beta);
+                        }
+                    } else if depth >= MULTI_PROBCUT_MIN_DEPTH
                         && entry.is_none_or(|hit| hit.depth <= verify_depth)
                     {
                         let verify_beta = beta + probcut_verification_margin(empties, depth);
@@ -770,8 +787,10 @@ impl<'a, T: SearchTable> Search<'a, T> {
         } else {
             None
         };
-        let first_reduced =
-            first_reduced_move(depth, pv_node, ply).filter(|_| u32::from(depth) < empties);
+        // Static Othello probes use unreduced scores for Multi-ProbCut.
+        let first_reduced = first_reduced_move(depth, pv_node, ply).filter(|_| {
+            u32::from(depth) < empties && (position.quiescence || self.rule != Rule::Othello)
+        });
         let full_depth = first_reduced.unwrap_or(0);
         let adaptive_lmr = !pv_node && empties >= ADAPTIVE_LMR_MIN_EMPTIES;
         let previous =
@@ -963,6 +982,19 @@ fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
         _ => 112,
     };
     phase_margin + 8 * i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH))
+}
+
+fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> {
+    if !(MULTI_PROBCUT_MIN_DEPTH..=MULTI_PROBCUT_MAX_DEPTH).contains(&depth) {
+        return None;
+    }
+    // Same-parity 4–5 ply cutoffs fitted against full-width XOT search windows.
+    let (scout_floor, margin) = match empties {
+        44.. => (28, 48),
+        32..=43 => (64, 64),
+        _ => (96, 96),
+    };
+    (scout_gap >= scout_floor).then_some(margin + 4 * i32::from(depth.saturating_sub(11)))
 }
 
 fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
@@ -1579,6 +1611,25 @@ mod tests {
         assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
         assert_eq!(search.nodes, before_verification + 1);
         assert_eq!(search.table.get(probe_position).unwrap().depth, 4);
+
+        let cut_beta = beta + multi_probcut_margin(60, depth, first - beta).unwrap();
+        assert!(verify_beta < cut_beta);
+        search
+            .table
+            .store(probe_position, 4, cut_beta, best, Bound::Lower);
+        search.nodes = 0;
+        assert_eq!(
+            search.negamax(position, depth, 0, beta - 1, beta),
+            Some(beta)
+        );
+        assert!(search.table.get(position).is_none());
+        assert_eq!(search.table.get(probe_position).unwrap().depth, 4);
+
+        search
+            .table
+            .store(position, depth - 1, beta - 1, best, Bound::Upper);
+        search.nodes = 0;
+        assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
 
         let board = Board::from_diagram(
             "--------------------XO-----OX------OXX-----OOO-----X-O----------",

@@ -3,7 +3,11 @@ name = "pentimento"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Memory", "Win32_System_Threading"] }
 
 [profile.release]
 lto = "fat"

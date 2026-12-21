@@ -1,9 +1,13 @@
 use std::collections::TryReserveError;
 use std::mem::size_of;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
 use crate::board::{Board, Color, Square, squares};
 use crate::perft::Rule;
+
+#[cfg(any(target_os = "linux", windows))]
+mod pages;
 
 pub const DEFAULT_HASH_MIB: usize = 64;
 pub const MAX_HASH_MIB: usize = 1024;
@@ -124,6 +128,7 @@ const fn flip_keys() -> [u64; 64] {
     keys
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy)]
 pub(crate) enum Bound {
     Exact,
@@ -131,35 +136,53 @@ pub(crate) enum Bound {
     Lower,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
-    discs: (u64, u64),
     pub score: i32,
     pub depth: u8,
-    square: u8,
-    pub bound: Bound,
+    move_bound: u8,
     generation: u8,
+    tag: u8,
 }
 
 impl Entry {
     const EMPTY: Self = Self {
-        discs: (0, 0),
         score: 0,
         depth: 0,
-        square: 0,
-        bound: Bound::Exact,
+        move_bound: 0,
         generation: 0,
+        tag: 0,
     };
 
     pub(crate) fn best(self) -> Square {
-        Square::from_index(self.square)
+        Square::from_index(self.move_bound & 63)
+    }
+
+    pub(crate) fn bound(self) -> Bound {
+        match self.move_bound >> 6 {
+            1 => Bound::Upper,
+            2 => Bound::Lower,
+            _ => Bound::Exact,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bound(&mut self, bound: Bound) {
+        self.move_bound = (self.move_bound & 63) | ((bound as u8) << 6);
     }
 }
 
 const WAYS: usize = 4;
 
-// A bucket fits in one cache line on Apple Silicon.
-#[repr(C, align(128))]
+fn board_tag(board: Board) -> u8 {
+    let (player, opponent) = board.bitboards();
+    ((player.rotate_left(13) ^ opponent.rotate_left(31)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56)
+        as u8
+}
+
+// One 64-byte bucket holds four full keys and their search data.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Bucket {
     keys: [u64; WAYS],
@@ -173,19 +196,26 @@ impl Bucket {
     };
 
     #[inline]
-    fn find(&self, position: Position) -> Option<usize> {
+    fn find(&self, key: u64, tag: impl Fn() -> u8) -> Option<usize> {
         (0..WAYS).find(|&slot| {
-            self.keys[slot] == position.key
+            self.keys[slot] == key
                 && self.entries[slot].depth != 0
-                && self.entries[slot].discs == position.board.bitboards()
+                && self.entries[slot].tag == tag()
         })
     }
 
+    #[inline]
+    fn get(&self, position: Position) -> Option<Entry> {
+        let slot = self.find(position.key, || board_tag(position.board))?;
+        Some(self.entries[slot])
+    }
+
     fn store(&mut self, position: Position, mut incoming: Entry) -> bool {
-        let (slot, inserted) = if let Some(slot) = self.find(position) {
+        let tag = board_tag(position.board);
+        let (slot, inserted) = if let Some(slot) = self.find(position.key, || tag) {
             let entry = &mut self.entries[slot];
             let weaker_bound = entry.depth == incoming.depth
-                && match (entry.bound, incoming.bound) {
+                && match (entry.bound(), incoming.bound()) {
                     (Bound::Exact, Bound::Lower | Bound::Upper) => true,
                     (Bound::Lower, Bound::Lower) => incoming.score < entry.score,
                     (Bound::Upper, Bound::Upper) => incoming.score > entry.score,
@@ -210,8 +240,8 @@ impl Bucket {
                 .unwrap();
             (slot, false)
         };
-        incoming.discs = position.board.bitboards();
         self.keys[slot] = position.key;
+        incoming.tag = tag;
         self.entries[slot] = incoming;
         inserted
     }
@@ -221,11 +251,73 @@ pub(crate) trait SearchTable {
     const SHARED: bool = false;
     fn get(&self, position: Position) -> Option<Entry>;
     fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound);
+    fn prefetch(&self, _position: Position) {}
+}
+
+#[inline(always)]
+fn bucket_index(key: u64, len: usize) -> usize {
+    ((u128::from(key) * len as u128) >> 64) as usize
+}
+
+#[inline(always)]
+fn prefetch_bucket(base: *const Bucket, len: usize, key: u64) {
+    const MIN_BUCKETS: usize = 32 * 1024 * 1024 / size_of::<Bucket>();
+    if len < MIN_BUCKETS {
+        return;
+    }
+    let bucket = base.wrapping_add(bucket_index(key, len)).cast::<i8>();
+    // SAFETY: The hint addresses a bucket in a live table. It does not read the bucket in Rust.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(bucket);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{_PREFETCH_LOCALITY3, _PREFETCH_READ, _prefetch};
+        _prefetch::<_PREFETCH_READ, _PREFETCH_LOCALITY3>(bucket);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = bucket;
+}
+
+enum Buckets {
+    Heap(Vec<Bucket>),
+    #[cfg(any(target_os = "linux", windows))]
+    Pages(pages::PageBuckets),
+}
+
+impl Default for Buckets {
+    fn default() -> Self {
+        Self::Heap(Vec::new())
+    }
+}
+
+impl Deref for Buckets {
+    type Target = [Bucket];
+
+    fn deref(&self) -> &[Bucket] {
+        match self {
+            Self::Heap(buckets) => buckets,
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Pages(buckets) => buckets.as_slice(),
+        }
+    }
+}
+
+impl DerefMut for Buckets {
+    fn deref_mut(&mut self) -> &mut [Bucket] {
+        match self {
+            Self::Heap(buckets) => buckets,
+            #[cfg(any(target_os = "linux", windows))]
+            Self::Pages(buckets) => buckets.as_mut_slice(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct TranspositionTable {
-    buckets: Vec<Bucket>,
+    buckets: Buckets,
     occupied: usize,
     generation: u8,
 }
@@ -233,11 +325,18 @@ pub struct TranspositionTable {
 impl TranspositionTable {
     pub fn new(mib: usize) -> Result<Self, TryReserveError> {
         let count = mib.saturating_mul(1024 * 1024) / size_of::<Bucket>();
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(buckets) = pages::PageBuckets::new(count) {
+            return Ok(Self {
+                buckets: Buckets::Pages(buckets),
+                ..Self::default()
+            });
+        }
         let mut buckets = Vec::new();
         buckets.try_reserve_exact(count)?;
         buckets.resize(count, Bucket::EMPTY);
         Ok(Self {
-            buckets,
+            buckets: Buckets::Heap(buckets),
             ..Self::default()
         })
     }
@@ -275,13 +374,13 @@ impl TranspositionTable {
 
     #[inline]
     fn index(&self, key: u64) -> usize {
-        ((u128::from(key) * self.buckets.len() as u128) >> 64) as usize
+        bucket_index(key, self.buckets.len())
     }
 
     #[inline]
     pub(crate) fn get(&self, position: Position) -> Option<Entry> {
         let bucket = self.buckets.get(self.index(position.key))?;
-        Some(bucket.entries[bucket.find(position)?])
+        bucket.get(position)
     }
 
     pub(crate) fn store(
@@ -302,10 +401,9 @@ impl TranspositionTable {
             Entry {
                 score,
                 depth,
-                square: best.index() as u8,
-                bound,
+                move_bound: best.index() as u8 | ((bound as u8) << 6),
+                tag: 0,
                 generation,
-                ..Entry::EMPTY
             },
         ));
     }
@@ -318,6 +416,11 @@ impl SearchTable for TranspositionTable {
 
     fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound) {
         self.store(position, depth, score, best, bound);
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, position: Position) {
+        prefetch_bucket(self.buckets.as_ptr(), self.buckets.len(), position.key);
     }
 }
 
@@ -337,7 +440,7 @@ pub(crate) struct SharedTable<'a> {
 
 impl SharedTable<'_> {
     fn index(&self, position: Position) -> (usize, usize) {
-        let index = ((u128::from(position.key) * self.len as u128) >> 64) as usize;
+        let index = bucket_index(position.key, self.len);
         (index >> self.shard_shift, index & self.shard_mask)
     }
 }
@@ -349,7 +452,7 @@ impl SearchTable for &SharedTable<'_> {
         let (shard, offset) = self.index(position);
         let shard = self.shards.get(shard)?.lock().unwrap();
         let bucket = &shard.buckets[offset];
-        Some(bucket.entries[bucket.find(position)?])
+        bucket.get(position)
     }
 
     fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound) {
@@ -363,10 +466,9 @@ impl SearchTable for &SharedTable<'_> {
             Entry {
                 score,
                 depth,
-                square: best.index() as u8,
-                bound,
+                move_bound: best.index() as u8 | ((bound as u8) << 6),
+                tag: 0,
                 generation: self.generation,
-                ..Entry::EMPTY
             },
         );
         shard.inserted += usize::from(inserted);
@@ -426,10 +528,12 @@ mod tests {
     #[test]
     fn table_uses_the_budget_and_replaces_entries_after_it_fills() {
         let large = TranspositionTable::new(3).unwrap();
-        assert_eq!(size_of::<Bucket>(), 128);
+        assert_eq!(size_of::<Bucket>(), 64);
+        assert_eq!(std::mem::align_of::<Bucket>(), 64);
+        assert_eq!(size_of::<Entry>(), 8);
         assert_eq!(large.buckets.len() * size_of::<Bucket>(), 3 * 1024 * 1024);
         let mut table = TranspositionTable {
-            buckets: vec![Bucket::EMPTY],
+            buckets: Buckets::Heap(vec![Bucket::EMPTY]),
             ..TranspositionTable::default()
         };
         let root = Position::new(Board::start(), Color::Black, Rule::Othello);
@@ -470,6 +574,24 @@ mod tests {
         assert_eq!(table.occupied, 2);
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn large_table_starts_empty_and_keeps_shared_writes() {
+        let position = Position::new(Board::start(), Color::Black, Rule::Othello);
+        let best = squares(position.board.moves()).next().unwrap();
+        let mut table = TranspositionTable::new(64).unwrap();
+        assert_eq!(table.buckets.len() * size_of::<Bucket>(), 64 * 1024 * 1024);
+        assert!(table.get(position).is_none());
+        {
+            let shared = table.share();
+            let mut worker = &shared;
+            worker.store(position, 9, -64000, best, Bound::Exact);
+        }
+        let hit = table.get(position).unwrap();
+        assert_eq!((hit.depth, hit.score, hit.best()), (9, -64000, best));
+        assert_eq!(table.occupied, 1);
+    }
+
     #[test]
     fn table_keeps_exact_and_tighter_bounds_at_equal_depth() {
         use Bound::{Exact, Lower, Upper};
@@ -492,7 +614,7 @@ mod tests {
             ((6, 20, Lower), (5, 24, Exact), true),
         ] {
             let mut table = TranspositionTable {
-                buckets: vec![Bucket::EMPTY],
+                buckets: Buckets::Heap(vec![Bucket::EMPTY]),
                 ..TranspositionTable::default()
             };
             table.store(position, old.0, old.1, first, old.2);
@@ -507,7 +629,7 @@ mod tests {
             let hit = table.get(position).unwrap();
             assert_eq!((hit.depth, hit.score, hit.best()), (depth, score, square));
             assert_eq!(
-                std::mem::discriminant(&hit.bound),
+                std::mem::discriminant(&hit.bound()),
                 std::mem::discriminant(&bound)
             );
             assert_eq!(hit.generation, table.generation);

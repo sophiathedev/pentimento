@@ -44,6 +44,7 @@ const SINGULAR_MAX_PLY: usize = 2;
 const SINGULAR_MARGIN: i32 = 32;
 const DEEP_TT_MARGIN: i32 = 16;
 const DEEP_TT_ODD_MARGIN: i32 = 32;
+const TT_PREFETCH_MIN_DEPTH: u8 = 6;
 pub const TERMINAL_UNIT: i32 = 1_000;
 
 pub struct Limits {
@@ -475,6 +476,9 @@ impl<'a, T: SearchTable> Search<'a, T> {
             ..
         } = root;
         let child = position.play(square, depth > 2);
+        if !T::SHARED && depth >= TT_PREFETCH_MIN_DEPTH {
+            self.table.prefetch(child);
+        }
         if depth >= ROOT_LMR_MIN_DEPTH
             && u32::from(depth) < 64 - position.board.count()
             && original_alpha.abs().max(beta.abs()) < TERMINAL_UNIT
@@ -643,7 +647,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
             && !pv_node
         {
             if hit.depth == depth
-                && match hit.bound {
+                && match hit.bound() {
                     Bound::Exact => true,
                     Bound::Lower => hit.score >= beta,
                     Bound::Upper => hit.score <= alpha,
@@ -739,7 +743,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
                             if verify >= verify_beta
                                 && let Some(hit) = self.table.get(probe_position)
                                 && hit.depth == verify_depth
-                                && matches!(hit.bound, Bound::Exact | Bound::Lower)
+                                && matches!(hit.bound(), Bound::Exact | Bound::Lower)
                                 && hit.score >= verify_beta
                             {
                                 // Try this move first so it reaches full depth before any cutoff.
@@ -773,7 +777,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
             && let Some(hit) = entry
             && hit.depth.saturating_add(2) >= depth
             && u32::from(hit.depth) < empties
-            && matches!(hit.bound, Bound::Exact | Bound::Lower)
+            && matches!(hit.bound(), Bound::Exact | Bound::Lower)
             && hit.score.abs() < TERMINAL_UNIT
             && hit.best().bit() & moves != 0
             && moves.count_ones() > 1
@@ -805,6 +809,9 @@ impl<'a, T: SearchTable> Search<'a, T> {
             ordered(board, moves, preferred, depth, (replies, full_depth)).enumerate()
         {
             let child = position.play(square, depth > 2);
+            if !T::SHARED && depth >= TT_PREFETCH_MIN_DEPTH {
+                self.table.prefetch(child);
+            }
             if first_reduced.is_some_and(|first| index >= first)
                 && square.bit() & CORNERS == 0
                 && alpha.abs() < TERMINAL_UNIT
@@ -906,7 +913,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
             // The child's upper bound becomes a lower bound for this move after negation.
             self.table.get(child).is_some_and(|hit| {
                 hit.depth == child_depth
-                    && matches!(hit.bound, Bound::Exact | Bound::Upper)
+                    && matches!(hit.bound(), Bound::Exact | Bound::Upper)
                     && hit.score <= -beta
             })
         })
@@ -952,9 +959,9 @@ fn deeper_tt_cutoff(hit: Entry, depth: u8, alpha: i32, beta: i32) -> Option<i32>
     } else {
         DEEP_TT_ODD_MARGIN + 4 * i32::from(gap - 1)
     };
-    if matches!(hit.bound, Bound::Exact | Bound::Lower) && hit.score >= beta + margin {
+    if matches!(hit.bound(), Bound::Exact | Bound::Lower) && hit.score >= beta + margin {
         Some(beta)
-    } else if matches!(hit.bound, Bound::Exact | Bound::Upper) && hit.score <= alpha - margin {
+    } else if matches!(hit.bound(), Bound::Exact | Bound::Upper) && hit.score <= alpha - margin {
         Some(alpha)
     } else {
         None
@@ -1438,7 +1445,7 @@ mod tests {
         );
         let entry = search.table.get(position).unwrap();
         assert_eq!(entry.score, alpha);
-        assert!(matches!(entry.bound, Bound::Upper));
+        assert!(matches!(entry.bound(), Bound::Upper));
     }
 
     #[test]
@@ -1459,13 +1466,13 @@ mod tests {
             (TERMINAL_UNIT, Bound::Exact, 15, None),
         ] {
             hit.score = score;
-            hit.bound = bound;
+            hit.set_bound(bound);
             assert_eq!(deeper_tt_cutoff(hit, 4, alpha, alpha + 1), expected);
             assert_eq!(deeper_tt_cutoff(hit, 5, alpha, alpha + 1), None);
             assert_eq!(deeper_tt_cutoff(hit, 6, alpha, alpha + 1), None);
         }
         hit.score = 48;
-        hit.bound = Bound::Lower;
+        hit.set_bound(Bound::Lower);
         assert_eq!(deeper_tt_cutoff(hit, 5, 15, 16), Some(16));
         assert_eq!(deeper_tt_cutoff(hit, 5, 16, 17), None);
     }
@@ -1526,7 +1533,7 @@ mod tests {
             );
             if cuts {
                 let hit = search.table.get(position).unwrap();
-                assert!(matches!(hit.bound, Bound::Lower));
+                assert!(matches!(hit.bound(), Bound::Lower));
                 assert_eq!((hit.depth, hit.score, hit.best()), (depth, beta, square));
             } else {
                 assert!(search.table.get(position).is_none());
@@ -1655,7 +1662,7 @@ mod tests {
         assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
         let deep = search.table.get(position).unwrap();
         assert_eq!(deep.depth, depth);
-        assert!(matches!(deep.bound, Bound::Upper));
+        assert!(matches!(deep.bound(), Bound::Upper));
     }
 
     #[test]

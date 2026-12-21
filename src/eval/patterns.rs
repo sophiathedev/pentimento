@@ -23,54 +23,30 @@ const INNER_LINE_WEIGHTS: &[u8; MODEL_PHASES * STATES] = include_bytes!("pattern
 // Fitted on 9,500 XOT openings, seed 43817, with the depth-7 7043c6e teacher.
 const THIRD_LINE_WEIGHTS: &[u8; MODEL_PHASES * STATES] = include_bytes!("patterns-third-line.bin");
 
-// Match each packed index's bit width so the hot lookups need no bounds branches.
-struct ModelPhase {
-    edges: [u8; 1 << 16],
-    corners: [u8; 1 << 16],
-    corners3: [u8; 1 << CORNER_FIELD_BITS],
-    inner: [u8; 1 << FIELD_BITS],
-    third: [u8; 1 << FIELD_BITS],
-}
+const CORNERS_OFFSET: usize = EDGE_X_STATES;
+const CORNERS3_OFFSET: usize = CORNERS_OFFSET + CORNER_2X5_STATES;
+const INNER_OFFSET: usize = CORNERS3_OFFSET + CORNER_STATES;
+const THIRD_OFFSET: usize = INNER_OFFSET + STATES;
+// Retain padding only after the last family so masked indices stay in bounds.
+type ModelPhase = [u8; THIRD_OFFSET + (1 << FIELD_BITS)];
 
 static MODEL_WEIGHTS: [ModelPhase; MODEL_PHASES] = {
-    let mut tables = [const {
-        ModelPhase {
-            edges: [0; 1 << 16],
-            corners: [0; 1 << 16],
-            corners3: [0; 1 << CORNER_FIELD_BITS],
-            inner: [0; 1 << FIELD_BITS],
-            third: [0; 1 << FIELD_BITS],
-        }
-    }; MODEL_PHASES];
+    let mut tables = [[0; size_of::<ModelPhase>()]; MODEL_PHASES];
     let mut phase = 0;
     while phase < MODEL_PHASES {
-        let table = &mut tables[phase];
-        table
-            .edges
-            .split_at_mut(EDGE_X_STATES)
-            .0
-            .copy_from_slice(&EDGE_X_WEIGHTS.as_chunks::<EDGE_X_STATES>().0[phase]);
-        table
-            .corners
-            .split_at_mut(CORNER_2X5_STATES)
-            .0
-            .copy_from_slice(&CORNER_2X5_WEIGHTS.as_chunks::<CORNER_2X5_STATES>().0[phase]);
-        table
-            .corners3
-            .split_at_mut(CORNER_STATES)
-            .0
-            .copy_from_slice(
-                WEIGHTS.as_chunks::<WEIGHTS_PER_PHASE>().0[phase]
-                    .split_at(LEGACY_WEIGHTS_PER_PHASE)
-                    .1,
-            );
-        table
-            .inner
-            .split_at_mut(STATES)
-            .0
-            .copy_from_slice(&INNER_LINE_WEIGHTS.as_chunks::<STATES>().0[phase]);
-        table
-            .third
+        let (edges, tail) = tables[phase].split_at_mut(CORNERS_OFFSET);
+        let (corners, tail) = tail.split_at_mut(CORNER_2X5_STATES);
+        let (corners3, tail) = tail.split_at_mut(CORNER_STATES);
+        let (inner, third) = tail.split_at_mut(STATES);
+        edges.copy_from_slice(&EDGE_X_WEIGHTS.as_chunks::<EDGE_X_STATES>().0[phase]);
+        corners.copy_from_slice(&CORNER_2X5_WEIGHTS.as_chunks::<CORNER_2X5_STATES>().0[phase]);
+        corners3.copy_from_slice(
+            WEIGHTS.as_chunks::<WEIGHTS_PER_PHASE>().0[phase]
+                .split_at(LEGACY_WEIGHTS_PER_PHASE)
+                .1,
+        );
+        inner.copy_from_slice(&INNER_LINE_WEIGHTS.as_chunks::<STATES>().0[phase]);
+        third
             .split_at_mut(STATES)
             .0
             .copy_from_slice(&THIRD_LINE_WEIGHTS.as_chunks::<STATES>().0[phase]);
@@ -367,10 +343,10 @@ fn model_band<const CORNER3: bool>(weights: &ModelPhase, player: u32, opponent: 
         + 2 * MODEL_ROWS[1][(opponent >> 8) as u8 as usize];
     let ids = near + (far & ((1 << INNER_LINE_SHIFT) - 1));
     let line = ((far >> INNER_LINE_SHIFT) & FIELD_MASK) as usize;
-    let mut score = i32::from(weights.corners[ids as u16 as usize] as i8)
-        + i32::from(weights.corners[(ids >> 16) as u16 as usize] as i8)
-        + i32::from(weights.edges[(ids >> 32) as u16 as usize] as i8)
-        + i32::from(weights.inner[line] as i8);
+    let mut score = i32::from(weights[CORNERS_OFFSET + ids as u16 as usize] as i8)
+        + i32::from(weights[CORNERS_OFFSET + (ids >> 16) as u16 as usize] as i8)
+        + i32::from(weights[(ids >> 32) as u16 as usize] as i8)
+        + i32::from(weights[INNER_OFFSET + line] as i8);
     let player_third = (player >> 16) as u8;
     let opponent_third = (opponent >> 16) as u8;
     let third_line = if CORNER3 {
@@ -382,12 +358,13 @@ fn model_band<const CORNER3: bool>(weights: &ModelPhase, player: u32, opponent: 
         let ids = first_two + 729 * ((third >> CORNER_SHIFT) & CORNER_ROW_MASK);
         let left = (ids & CORNER_FIELD_MASK) as usize;
         let right = ((ids >> CORNER_FIELD_BITS) & CORNER_FIELD_MASK) as usize;
-        score += i32::from(weights.corners3[left] as i8) + i32::from(weights.corners3[right] as i8);
+        score += i32::from(weights[CORNERS3_OFFSET + left] as i8)
+            + i32::from(weights[CORNERS3_OFFSET + right] as i8);
         (third & FIELD_MASK) as usize
     } else {
         usize::from(encode(player_third, opponent_third))
     };
-    score + i32::from(weights.third[third_line & FIELD_MASK as usize] as i8)
+    score + i32::from(weights[THIRD_OFFSET + (third_line & FIELD_MASK as usize)] as i8)
 }
 
 #[inline]

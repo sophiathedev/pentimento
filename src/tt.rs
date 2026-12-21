@@ -1,5 +1,6 @@
 use std::collections::TryReserveError;
 use std::mem::size_of;
+use std::sync::Mutex;
 
 use crate::board::{Board, Color, Square, squares};
 use crate::perft::Rule;
@@ -179,6 +180,47 @@ impl Bucket {
                 && self.entries[slot].discs == position.board.bitboards()
         })
     }
+
+    fn store(&mut self, position: Position, mut incoming: Entry) -> bool {
+        let (slot, inserted) = if let Some(slot) = self.find(position) {
+            let entry = &mut self.entries[slot];
+            let weaker_bound = entry.depth == incoming.depth
+                && match (entry.bound, incoming.bound) {
+                    (Bound::Exact, Bound::Lower | Bound::Upper) => true,
+                    (Bound::Lower, Bound::Lower) => incoming.score < entry.score,
+                    (Bound::Upper, Bound::Upper) => incoming.score > entry.score,
+                    _ => false,
+                };
+            if entry.depth > incoming.depth || weaker_bound {
+                entry.generation = incoming.generation;
+                return false;
+            }
+            (slot, false)
+        } else if let Some(slot) = self.entries.iter().position(|entry| entry.depth == 0) {
+            (slot, true)
+        } else {
+            let (slot, _) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| {
+                    i16::from(entry.depth)
+                        - 4 * i16::from(incoming.generation.wrapping_sub(entry.generation))
+                })
+                .unwrap();
+            (slot, false)
+        };
+        incoming.discs = position.board.bitboards();
+        self.keys[slot] = position.key;
+        self.entries[slot] = incoming;
+        inserted
+    }
+}
+
+pub(crate) trait SearchTable {
+    const SHARED: bool = false;
+    fn get(&self, position: Position) -> Option<Entry>;
+    fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound);
 }
 
 #[derive(Default)]
@@ -210,6 +252,27 @@ impl TranspositionTable {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    pub(crate) fn share(&mut self) -> SharedTable<'_> {
+        let shard_len = self.buckets.len().div_ceil(256).max(1).next_power_of_two();
+        SharedTable {
+            len: self.buckets.len(),
+            shard_shift: shard_len.trailing_zeros(),
+            shard_mask: shard_len - 1,
+            generation: self.generation,
+            occupied: &mut self.occupied,
+            shards: self
+                .buckets
+                .chunks_mut(shard_len)
+                .map(|buckets| {
+                    Mutex::new(Shard {
+                        buckets,
+                        inserted: 0,
+                    })
+                })
+                .collect(),
+        }
+    }
+
     #[inline]
     fn index(&self, key: u64) -> usize {
         ((u128::from(key) * self.buckets.len() as u128) >> 64) as usize
@@ -234,44 +297,94 @@ impl TranspositionTable {
         let Some(bucket) = self.buckets.get_mut(index) else {
             return;
         };
-        let slot = if let Some(slot) = bucket.find(position) {
-            let entry = &mut bucket.entries[slot];
-            let weaker_bound = entry.depth == depth
-                && match (entry.bound, bound) {
-                    (Bound::Exact, Bound::Lower | Bound::Upper) => true,
-                    (Bound::Lower, Bound::Lower) => score < entry.score,
-                    (Bound::Upper, Bound::Upper) => score > entry.score,
-                    _ => false,
-                };
-            if entry.depth > depth || weaker_bound {
-                entry.generation = generation;
-                return;
-            }
-            slot
-        } else if let Some(slot) = bucket.entries.iter().position(|entry| entry.depth == 0) {
-            self.occupied += 1;
-            slot
-        } else {
-            bucket
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| {
-                    i16::from(entry.depth)
-                        - 4 * i16::from(generation.wrapping_sub(entry.generation))
-                })
-                .unwrap()
-                .0
+        self.occupied += usize::from(bucket.store(
+            position,
+            Entry {
+                score,
+                depth,
+                square: best.index() as u8,
+                bound,
+                generation,
+                ..Entry::EMPTY
+            },
+        ));
+    }
+}
+
+impl SearchTable for TranspositionTable {
+    fn get(&self, position: Position) -> Option<Entry> {
+        self.get(position)
+    }
+
+    fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound) {
+        self.store(position, depth, score, best, bound);
+    }
+}
+
+struct Shard<'a> {
+    buckets: &'a mut [Bucket],
+    inserted: usize,
+}
+
+pub(crate) struct SharedTable<'a> {
+    shards: Vec<Mutex<Shard<'a>>>,
+    len: usize,
+    shard_shift: u32,
+    shard_mask: usize,
+    generation: u8,
+    occupied: &'a mut usize,
+}
+
+impl SharedTable<'_> {
+    fn index(&self, position: Position) -> (usize, usize) {
+        let index = ((u128::from(position.key) * self.len as u128) >> 64) as usize;
+        (index >> self.shard_shift, index & self.shard_mask)
+    }
+}
+
+impl SearchTable for &SharedTable<'_> {
+    const SHARED: bool = true;
+
+    fn get(&self, position: Position) -> Option<Entry> {
+        let (shard, offset) = self.index(position);
+        let shard = self.shards.get(shard)?.lock().unwrap();
+        let bucket = &shard.buckets[offset];
+        Some(bucket.entries[bucket.find(position)?])
+    }
+
+    fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound) {
+        let (shard, offset) = self.index(position);
+        let Some(shard) = self.shards.get(shard) else {
+            return;
         };
-        bucket.keys[slot] = position.key;
-        bucket.entries[slot] = Entry {
-            discs: position.board.bitboards(),
-            score,
-            depth,
-            square: best.index() as u8,
-            bound,
-            generation,
-        };
+        let mut shard = shard.lock().unwrap();
+        let inserted = shard.buckets[offset].store(
+            position,
+            Entry {
+                score,
+                depth,
+                square: best.index() as u8,
+                bound,
+                generation: self.generation,
+                ..Entry::EMPTY
+            },
+        );
+        shard.inserted += usize::from(inserted);
+    }
+}
+
+impl Drop for SharedTable<'_> {
+    fn drop(&mut self) {
+        *self.occupied += self
+            .shards
+            .iter_mut()
+            .map(|shard| {
+                shard
+                    .get_mut()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .inserted
+            })
+            .sum::<usize>();
     }
 }
 

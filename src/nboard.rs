@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pentimento::board::{Action, Board, Color, Square};
 use pentimento::perft::Rule;
-use pentimento::search::{self, Limits, TERMINAL_UNIT};
+use pentimento::search::{self, Limits, MAX_THREADS, TERMINAL_UNIT};
 use pentimento::solver;
 use pentimento::tt::{MAX_HASH_MIB, TranspositionTable};
 
@@ -15,7 +15,11 @@ const DEFAULT_DEPTH: u8 = 12;
 const DEFAULT_HASH_MIB: usize = 512;
 const UNTIMED_GO_BUDGET: Duration = Duration::from_secs(3);
 
-pub fn run(lines: impl Iterator<Item = io::Result<String>>, legacy: bool) -> io::Result<()> {
+pub fn run(
+    lines: impl Iterator<Item = io::Result<String>>,
+    legacy: bool,
+    default_threads: usize,
+) -> io::Result<()> {
     let hash_mib = std::env::var_os("PENTIMENTO_HASH_MIB")
         .map(|value| {
             value
@@ -31,10 +35,26 @@ pub fn run(lines: impl Iterator<Item = io::Result<String>>, legacy: bool) -> io:
         })
         .transpose()?
         .unwrap_or(DEFAULT_HASH_MIB);
+    let threads = std::env::var_os("PENTIMENTO_THREADS")
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|text| text.parse::<usize>().ok())
+                .filter(|threads| (1..=MAX_THREADS).contains(threads))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("PENTIMENTO_THREADS must be between 1 and {MAX_THREADS}"),
+                    )
+                })
+        })
+        .transpose()?
+        .unwrap_or(default_threads);
     let mut session = Session {
         game: Game::default(),
         depth: DEFAULT_DEPTH,
         hash_mib,
+        threads,
         legacy,
         worker: None,
         table: None,
@@ -52,6 +72,7 @@ struct Session {
     game: Game,
     depth: u8,
     hash_mib: usize,
+    threads: usize,
     legacy: bool,
     worker: Option<Worker>,
     table: Option<TranspositionTable>,
@@ -132,13 +153,14 @@ impl Session {
         let game = self.game;
         let depth = self.depth;
         let hash_mib = self.hash_mib;
+        let threads = self.threads;
         let mut table = self.table.take();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("nboard-search".into())
             .spawn(move || {
-                think(game, depth, hash_mib, hint, &cancel, &mut table);
+                think(game, depth, hash_mib, threads, hint, &cancel, &mut table);
                 table
             })?;
         self.worker = Some(Worker { stop, thread });
@@ -163,6 +185,7 @@ fn think(
     game: Game,
     depth: u8,
     hash_mib: usize,
+    threads: usize,
     hint: bool,
     stop: &AtomicBool,
     table: &mut Option<TranspositionTable>,
@@ -183,7 +206,9 @@ fn think(
         let seconds = start.elapsed().as_secs_f64();
         let score = f64::from(solution.margin);
         let action = action_text(solution.action);
+        let depth = 64 - board.count();
         emit(format_args!("nodestats {} {seconds:.3}", solution.nodes));
+        emit(format_args!("status depth {depth}@100%"));
         emit(format_args!("=== {action}/{score:.2}/{seconds:.3}"));
         return;
     }
@@ -200,7 +225,7 @@ fn think(
     });
     let elapsed = start.elapsed();
     let mut score = None;
-    let action = search::search_with_table(
+    let action = search::search_with_threads(
         board,
         game.side,
         Rule::Othello,
@@ -213,13 +238,21 @@ fn think(
         },
         stop,
         table,
+        threads,
         |iteration| {
             let eval = in_discs(iteration.score);
             score = Some(eval);
-            if !iteration.complete {
+            let depth = iteration.depth;
+            let confidence = if iteration.action == Action::GameOver {
+                "100"
+            } else {
+                "?"
+            };
+            if iteration.complete {
+                emit(format_args!("status depth {depth}@{confidence}%"));
+            } else {
                 emit(format_args!(
-                    "status verified root move at depth {}",
-                    iteration.depth
+                    "status verified root move at depth {depth}@{confidence}%"
                 ));
             }
             if hint && iteration.action != Action::GameOver {
@@ -244,9 +277,6 @@ fn think(
             "=== {action}/{score}/{:.3}",
             start.elapsed().as_secs_f64()
         ));
-    }
-    if hint {
-        emit(format_args!("status"));
     }
 }
 

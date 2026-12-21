@@ -1,11 +1,15 @@
 use std::cmp::Reverse;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::{Action, Board, Color, Square, squares};
 use crate::eval::{CORNERS, difference, evaluate, evaluate_with_moves, neighbors};
 use crate::perft::Rule;
-use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, TranspositionTable};
+use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, SearchTable, TranspositionTable};
+
+#[path = "ybwc.rs"]
+mod ybwc;
+pub use ybwc::{DEFAULT_THREADS, MAX_THREADS, search_with_threads};
 
 const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
@@ -84,10 +88,36 @@ pub fn search_with_table(
     limits: Limits,
     stop: &AtomicBool,
     table: &mut TranspositionTable,
+    report: impl FnMut(Iteration),
+) -> Option<Action> {
+    table.new_search();
+    iterative_deepening(
+        Position::new(board, side, rule),
+        Search::new(rule, limits, stop, table),
+        Search::root,
+        report,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Root {
+    position: Position,
+    moves: u64,
+    depth: u8,
+    previous: Square,
+    window: [i32; 2],
+}
+
+fn iterative_deepening<'a>(
+    root: Position,
+    mut search: Search<'a>,
+    mut search_root: impl FnMut(&mut Search<'a>, Root, &mut [u64; 64]) -> Option<(i32, Action)>,
     mut report: impl FnMut(Iteration),
 ) -> Option<Action> {
+    let board = root.board;
+    let rule = search.rule;
     let moves = board.moves();
-    let allowed = match limits.root_moves {
+    let allowed = match search.limits.root_moves {
         Some(mask) if mask & moves == 0 => return None,
         Some(mask) => mask & moves,
         None => moves,
@@ -106,28 +136,12 @@ pub fn search_with_table(
             nodes: 0,
             time: Duration::ZERO,
             action: best,
-            hashfull: table.hashfull(),
+            hashfull: search.table.hashfull(),
             pv: Vec::new(),
         });
         return Some(best);
     }
 
-    table.new_search();
-    let root = Position::new(board, side, rule);
-    let mut search = Search {
-        rule,
-        stop,
-        start: Instant::now(),
-        limits,
-        nodes: 0,
-        seldepth: 0,
-        root_effort: [0; 64],
-        partial_root: None,
-        continuation: ContinuationHistory::new(),
-        cutoff_history: [CutoffHistory::new(); 2],
-        table,
-        pv: vec![Vec::new(); MAX_PLY],
-    };
     let occupied = board.count();
     let max_depth = search.limits.depth.min((64 - occupied) as u8);
     // Standard XOT starts at 12 discs after eight placements.
@@ -136,19 +150,20 @@ pub fn search_with_table(
     let mut stable_iterations = 0;
     for depth in 1..=max_depth {
         let window = aspiration_window(depth, scores);
-        let (score, action, complete) = match search.iteration(root, allowed, depth, best, window) {
-            Some((score, action)) => (score, action, true),
-            None if rule == Rule::Othello
-                && search.limits.time.is_some()
-                && !stop.load(Ordering::Relaxed) =>
-            {
-                let Some((score, action)) = search.partial_root else {
-                    break;
-                };
-                (score, action, false)
-            }
-            None => break,
-        };
+        let (score, action, complete) =
+            match search.iteration(root, allowed, depth, best, window, &mut search_root) {
+                Some((score, action)) => (score, action, true),
+                None if rule == Rule::Othello
+                    && search.limits.time.is_some()
+                    && !search.stop.load(Ordering::Relaxed) =>
+                {
+                    let Some((score, action)) = search.partial_root else {
+                        break;
+                    };
+                    (score, action, false)
+                }
+                None => break,
+            };
         let stable = action == best
             && scores[0].is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
         stable_iterations = if stable { stable_iterations + 1 } else { 0 };
@@ -215,9 +230,11 @@ fn aspiration_window(depth: u8, scores: [Option<i32>; 4]) -> [i32; 2] {
     [center - margin, center + margin]
 }
 
-struct Search<'a> {
+struct Search<'a, T = TranspositionTable> {
     rule: Rule,
     stop: &'a AtomicBool,
+    split_stop: Option<&'a AtomicBool>,
+    node_budget: Option<&'a AtomicU64>,
     start: Instant,
     limits: Limits,
     nodes: u64,
@@ -226,10 +243,11 @@ struct Search<'a> {
     partial_root: Option<(i32, Action)>,
     continuation: ContinuationHistory,
     cutoff_history: [CutoffHistory; 2],
-    table: &'a mut TranspositionTable,
+    table: &'a mut T,
     pv: Vec<Vec<Action>>,
 }
 
+#[derive(Clone)]
 struct ContinuationHistory {
     scores: [[i16; 64]; 64],
     replies: [u64; 64],
@@ -287,7 +305,26 @@ impl CutoffHistory {
     }
 }
 
-impl Search<'_> {
+impl<'a, T: SearchTable> Search<'a, T> {
+    fn new(rule: Rule, limits: Limits, stop: &'a AtomicBool, table: &'a mut T) -> Self {
+        Self {
+            rule,
+            stop,
+            split_stop: None,
+            node_budget: None,
+            start: Instant::now(),
+            limits,
+            nodes: 0,
+            seldepth: 0,
+            root_effort: [0; 64],
+            partial_root: None,
+            continuation: ContinuationHistory::new(),
+            cutoff_history: [CutoffHistory::new(); 2],
+            table,
+            pv: vec![Vec::new(); MAX_PLY],
+        }
+    }
+
     fn expired(&self) -> bool {
         self.limits
             .time
@@ -297,8 +334,20 @@ impl Search<'_> {
     #[inline]
     fn visit(&mut self) -> Option<()> {
         if self.stop.load(Ordering::Relaxed)
+            || (T::SHARED
+                && self
+                    .split_stop
+                    .is_some_and(|stop| stop.load(Ordering::Relaxed)))
             || self.limits.nodes.is_some_and(|limit| self.nodes >= limit)
             || (self.nodes.is_multiple_of(256) && self.expired())
+            || (T::SHARED
+                && self.node_budget.is_some_and(|nodes| {
+                    nodes
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                            remaining.checked_sub(1)
+                        })
+                        .is_err()
+                }))
         {
             return None;
         }
@@ -313,6 +362,7 @@ impl Search<'_> {
         depth: u8,
         mut preferred: Action,
         mut window: [i32; 2],
+        mut search_root: impl FnMut(&mut Self, Root, &mut [u64; 64]) -> Option<(i32, Action)>,
     ) -> Option<(i32, Action)> {
         self.seldepth = 0;
         let incumbent = preferred;
@@ -323,9 +373,17 @@ impl Search<'_> {
             self.partial_root = None;
             let [alpha, beta] = window;
             let result = match preferred {
-                Action::Play(previous) => {
-                    self.root(position, moves, depth, previous, window, &mut effort)
-                }
+                Action::Play(previous) => search_root(
+                    self,
+                    Root {
+                        position,
+                        moves,
+                        depth,
+                        previous,
+                        window,
+                    },
+                    &mut effort,
+                ),
                 Action::Pass => self
                     .negamax(position, depth, 0, alpha, beta)
                     .map(|score| (score, Action::Pass)),
@@ -353,48 +411,30 @@ impl Search<'_> {
         }
     }
 
-    fn root(
-        &mut self,
-        position: Position,
-        moves: u64,
-        depth: u8,
-        previous: Square,
-        window: [i32; 2],
-        effort: &mut [u64; 64],
-    ) -> Option<(i32, Action)> {
+    fn root(&mut self, root: Root, effort: &mut [u64; 64]) -> Option<(i32, Action)> {
         self.visit()?;
         self.pv[0].clear();
+        let Root {
+            position,
+            moves,
+            depth,
+            previous,
+            window,
+        } = root;
         let [mut alpha, beta] = window;
         let mut score = -INF;
         let mut best = previous;
-        let reduce_root = depth >= ROOT_LMR_MIN_DEPTH
-            && u32::from(depth) < 64 - position.board.count()
-            && alpha.abs().max(beta.abs()) < TERMINAL_UNIT;
-        let cheap_refutation = self.root_effort[previous.index()] / 4;
         let mut skipped = false;
         for (index, square) in
             root_order(position.board, moves, previous, depth, &self.root_effort).enumerate()
         {
             let before = self.nodes;
-            let first = score == -INF;
-            let child = position.play(square, depth > 2);
-            let prior_effort = self.root_effort[square.index()];
-            if reduce_root
-                && index >= ROOT_LMR_FIRST_MOVE
-                && square.bit() & CORNERS == 0
-                && alpha.abs() < TERMINAL_UNIT
-                && (64..=cheap_refutation).contains(&prior_effort)
-            {
-                let threshold = alpha - ROOT_LMR_MARGIN;
-                let reduced = -self.negamax(child, depth - 3, 1, -threshold - 1, -threshold)?;
-                if reduced <= threshold {
-                    effort[square.index()] += self.nodes - before;
-                    skipped = true;
-                    continue;
-                }
-            }
-            let value = self.search_child(child, depth - 1, 1, alpha, beta, first)?;
+            let value = self.root_move(root, square, index, alpha)?;
             effort[square.index()] += self.nodes - before;
+            let Some(value) = value else {
+                skipped = true;
+                continue;
+            };
             if value > score {
                 score = value;
                 best = square;
@@ -406,7 +446,7 @@ impl Search<'_> {
                 alpha = value;
                 let action = Action::Play(square);
                 self.set_pv(0, action);
-                if !first {
+                if index != 0 {
                     // This full-window result beat the incumbent, which was searched first.
                     self.partial_root = Some((value, action));
                 }
@@ -417,6 +457,40 @@ impl Search<'_> {
             score = score.max(window[0]);
         }
         Some((score, Action::Play(best)))
+    }
+
+    fn root_move(
+        &mut self,
+        root: Root,
+        square: Square,
+        index: usize,
+        alpha: i32,
+    ) -> Option<Option<i32>> {
+        let Root {
+            position,
+            depth,
+            previous,
+            window: [original_alpha, beta],
+            ..
+        } = root;
+        let child = position.play(square, depth > 2);
+        if depth >= ROOT_LMR_MIN_DEPTH
+            && u32::from(depth) < 64 - position.board.count()
+            && original_alpha.abs().max(beta.abs()) < TERMINAL_UNIT
+            && index >= ROOT_LMR_FIRST_MOVE
+            && square.bit() & CORNERS == 0
+            && alpha.abs() < TERMINAL_UNIT
+            && (64..=self.root_effort[previous.index()] / 4)
+                .contains(&self.root_effort[square.index()])
+        {
+            let threshold = alpha - ROOT_LMR_MARGIN;
+            let reduced = -self.negamax(child, depth - 3, 1, -threshold - 1, -threshold)?;
+            if reduced <= threshold {
+                return Some(None);
+            }
+        }
+        self.search_child(child, depth - 1, 1, alpha, beta, index == 0)
+            .map(Some)
     }
 
     #[inline]
@@ -1052,6 +1126,8 @@ mod tests {
         let mut search = Search {
             rule: Rule::Othello,
             stop: &stop,
+            split_stop: None,
+            node_budget: None,
             start: Instant::now(),
             limits: Limits {
                 depth: 1,
@@ -1236,6 +1312,8 @@ mod tests {
         let mut search = Search {
             rule: Rule::Othello,
             stop: &stop,
+            split_stop: None,
+            node_budget: None,
             start: Instant::now(),
             limits: Limits {
                 depth: SHALLOW_ORDER_MIN_DEPTH,
@@ -1303,6 +1381,8 @@ mod tests {
         let mut search = Search {
             rule: Rule::Othello,
             stop: &AtomicBool::new(false),
+            split_stop: None,
+            node_budget: None,
             start: Instant::now(),
             limits: Limits {
                 depth,
@@ -1389,6 +1469,8 @@ mod tests {
             let mut search = Search {
                 rule: Rule::Othello,
                 stop: &AtomicBool::new(false),
+                split_stop: None,
+                node_budget: None,
                 start: Instant::now(),
                 limits: Limits {
                     depth,
@@ -1435,6 +1517,8 @@ mod tests {
         let mut search = Search {
             rule: Rule::Othello,
             stop: &AtomicBool::new(false),
+            split_stop: None,
+            node_budget: None,
             start: Instant::now(),
             limits: Limits {
                 depth,
@@ -1730,6 +1814,8 @@ mod tests {
             let mut search = Search {
                 rule: Rule::Othello,
                 stop: &AtomicBool::new(false),
+                split_stop: None,
+                node_budget: None,
                 start: Instant::now(),
                 limits: Limits {
                     depth,
@@ -1811,6 +1897,8 @@ mod tests {
             let mut search = Search {
                 rule: Rule::Othello,
                 stop: &stop,
+                split_stop: None,
+                node_budget: None,
                 start: Instant::now(),
                 limits: Limits {
                     depth,
@@ -1830,7 +1918,16 @@ mod tests {
             };
             let window = [guess - ASPIRATION_MARGIN, guess + ASPIRATION_MARGIN];
             let (bound, _) = search
-                .root(position, moves, depth, square, window, &mut [0; 64])
+                .root(
+                    Root {
+                        position,
+                        moves,
+                        depth,
+                        previous: square,
+                        window,
+                    },
+                    &mut [0; 64],
+                )
                 .unwrap();
             assert!(if guess < expected {
                 bound >= window[1]
@@ -1842,7 +1939,7 @@ mod tests {
             let preferred = Action::Play(square);
             assert!(
                 search
-                    .iteration(position, moves, depth, preferred, window)
+                    .iteration(position, moves, depth, preferred, window, Search::root)
                     .is_none()
             );
             assert_eq!(Some(search.nodes), search.limits.nodes);
@@ -1850,7 +1947,7 @@ mod tests {
 
             search.limits.nodes = None;
             let (score, action) = search
-                .iteration(position, moves, depth, preferred, window)
+                .iteration(position, moves, depth, preferred, window, Search::root)
                 .unwrap();
             assert_eq!(score, expected);
             assert_eq!(search.pv[0].first(), Some(&action));

@@ -4,6 +4,7 @@ use std::time::Instant;
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::evaluate;
 use pentimento::perft::{PerftMode, Rule, divide_with_mode};
+use pentimento::search::{DEFAULT_THREADS, MAX_THREADS};
 use pentimento::solver;
 use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable, zobrist_key};
 
@@ -19,6 +20,7 @@ struct Uci {
     rule: Rule,
     worker: Option<Worker>,
     hash_mib: usize,
+    threads: usize,
     table: Option<TranspositionTable>,
 }
 
@@ -30,6 +32,7 @@ impl Default for Uci {
             rule: Rule::Othello,
             worker: None,
             hash_mib: DEFAULT_HASH_MIB,
+            threads: DEFAULT_THREADS,
             table: None,
         }
     }
@@ -46,7 +49,7 @@ fn main() -> io::Result<()> {
             ["quit" | "exit"] => break,
             ["nboard", version @ ("1" | "2")] => {
                 uci.finish_search(false);
-                return nboard::run(lines, *version == "1");
+                return nboard::run(lines, *version == "1", uci.threads);
             }
             _ => uci.command(&tokens, &mut response)?,
         }
@@ -69,7 +72,7 @@ impl Uci {
         match tokens {
             ["uci"] => writeln!(
                 out,
-                "id name Pentimento {}\nid author Pentimento\noption name Rule type combo default Othello var Othello var Reversi\noption name Hash type spin default {DEFAULT_HASH_MIB} min 1 max {MAX_HASH_MIB}\nuciok",
+                "id name Pentimento {}\nid author Pentimento\noption name Rule type combo default Othello var Othello var Reversi\noption name Hash type spin default {DEFAULT_HASH_MIB} min 1 max {MAX_HASH_MIB}\noption name Threads type spin default {DEFAULT_THREADS} min 1 max {MAX_THREADS}\nuciok",
                 env!("CARGO_PKG_VERSION"),
             )?,
             ["isready"] => writeln!(out, "readyok")?,
@@ -89,6 +92,16 @@ impl Uci {
                 _ => writeln!(
                     out,
                     "info error: 'Hash' must be between 1 and {MAX_HASH_MIB} MiB"
+                )?,
+            },
+            ["setoption", "name", "Threads", "value", value] => match value.parse::<usize>() {
+                Ok(threads) if (1..=MAX_THREADS).contains(&threads) => {
+                    self.threads = threads;
+                    writeln!(out, "info string option Threads = {threads}")?;
+                }
+                _ => writeln!(
+                    out,
+                    "info error: 'Threads' must be between 1 and {MAX_THREADS}"
                 )?,
             },
             [
@@ -135,6 +148,7 @@ impl Uci {
                     self.rule,
                     job,
                     self.hash_mib,
+                    self.threads,
                     self.table.take(),
                 ) {
                     Ok(worker) => self.worker = Some(worker),
@@ -196,9 +210,10 @@ impl Uci {
             );
         };
         let elapsed = start.elapsed().as_secs_f64();
+        let depth = 64 - self.board.count();
         writeln!(
             out,
-            "info string exact margin {:+} nodes {} time {elapsed:.6} s",
+            "info string {depth}@100% exact margin {:+} nodes {} time {elapsed:.6} s",
             solution.margin, solution.nodes
         )?;
         writeln!(out, "bestmove {}", action_text(solution.action))

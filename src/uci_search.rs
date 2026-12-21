@@ -179,6 +179,7 @@ impl Worker {
         rule: Rule,
         job: Job,
         hash_mib: usize,
+        threads: usize,
         mut table: Option<TranspositionTable>,
     ) -> io::Result<Self> {
         let start = Instant::now();
@@ -207,25 +208,27 @@ impl Worker {
                         limits.time = limits.time.map(|time| time.saturating_sub(setup_time));
                         limits.soft_time =
                             limits.soft_time.map(|time| time.saturating_sub(setup_time));
-                        let action = search::search_with_table(
+                        let action = search::search_with_threads(
                             board,
                             side,
                             rule,
                             limits,
                             &run.stop,
                             table,
+                            threads,
                             |info| {
                                 if !info.complete {
                                     run.emit(format_args!(
-                                        "info string verified root move {} at depth {} score cp {}",
+                                        "info string verified root move {} at depth {}@?% score cp {}",
                                         action_text(info.action),
                                         info.depth,
                                         info.score
                                     ));
                                     return;
                                 }
+                                let confidence = if info.action == Action::GameOver { "100" } else { "?" };
                                 run.progress(
-                                    format_args!("depth {} seldepth {}", info.depth, info.seldepth),
+                                    (u32::from(info.depth), confidence),
                                     info.score,
                                     info.nodes,
                                     start.elapsed(),
@@ -299,8 +302,9 @@ impl Control {
         let margin = solution.margin;
         let seconds = elapsed.as_secs_f64();
         let pv = [solution.action];
+        let depth = 64 - board.count();
         self.progress(
-            format_args!("depth {}", 64 - board.count()),
+            (depth, "100"),
             i32::from(margin) * search::TERMINAL_UNIT,
             nodes,
             elapsed,
@@ -319,7 +323,7 @@ impl Control {
 
     fn progress(
         &self,
-        depth: fmt::Arguments<'_>,
+        (depth, confidence): (u32, &str),
         score: i32,
         nodes: u64,
         elapsed: Duration,
@@ -339,7 +343,7 @@ impl Control {
             }
         }
         self.emit(format_args!(
-            "info {depth} score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
+            "info depth {depth} selectivity {depth}@{confidence}% score cp {score} nodes {nodes} nps {nps} hashfull {hashfull} time {time}{line}"
         ));
     }
 

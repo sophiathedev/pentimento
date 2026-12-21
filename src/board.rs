@@ -230,7 +230,10 @@ impl Board {
             reverse_opponent,
         ]);
         let [a, b] = RAYS[square.0 as usize];
-        let flips = ray_flips(player, opponent, a) | ray_flips(player, opponent, b);
+        let first = ray_fill(player, opponent, a) & a;
+        let second = ray_fill(player, opponent, b);
+        // The rays in each lane are disjoint, so this lowers to a NEON bit select.
+        let flips = first ^ ((first ^ second) & b);
         let [forward, backward] =
             (simd_swizzle!(flips, [0, 1]) | simd_swizzle!(flips, [2, 3])).to_array();
         forward | backward.reverse_bits()
@@ -338,38 +341,30 @@ fn diagonal_moves(player: u64, opponent: u64) -> u64 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 fn diagonal_moves(player: u64, opponent: u64) -> u64 {
-    use std::arch::aarch64::*;
-
-    #[inline(always)]
-    unsafe fn diagonal<const SHIFT: i64>(p: uint64x2_t, o: uint64x2_t) -> uint64x2_t {
-        // SAFETY: The caller has NEON available.
-        unsafe {
-            let shift = vld1q_s64([SHIFT, -SHIFT].as_ptr());
-            let double = vld1q_s64([SHIFT * 2, -SHIFT * 2].as_ptr());
-            let mut run = vandq_u64(vshlq_u64(p, shift), o);
-            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, shift), o));
-            let pairs = vandq_u64(o, vshlq_u64(o, shift));
-            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, double), pairs));
-            run = vorrq_u64(run, vandq_u64(vshlq_u64(run, double), pairs));
-            vshlq_u64(run, shift)
-        }
-    }
-
-    // SAFETY: This implementation is compiled only with NEON enabled.
-    unsafe {
-        let p = vdupq_n_u64(player);
-        let o = vdupq_n_u64(opponent & INNER_FILES);
-        let moves = vorrq_u64(diagonal::<7>(p, o), diagonal::<9>(p, o));
-        vgetq_lane_u64::<0>(moves) | vgetq_lane_u64::<1>(moves)
-    }
+    // Okuhara's vertical mirror pairs the two diagonals at the same shift.
+    let inner = opponent & INNER_FILES;
+    let player = Simd::<u64, 2>::from_array([player, player.swap_bytes()]);
+    let mask = Simd::from_array([inner, inner.swap_bytes()]);
+    let mut up = (player << 7) & mask;
+    let mut down = (player >> 7) & mask;
+    up |= (up << 7) & mask;
+    down |= (down >> 7) & mask;
+    let up_pairs = mask & (mask << 7);
+    let down_pairs = up_pairs >> 7;
+    up |= (up << 14) & up_pairs;
+    down |= (down >> 14) & down_pairs;
+    up |= (up << 14) & up_pairs;
+    down |= (down >> 14) & down_pairs;
+    let [direct, mirrored] = ((up << 7) | (down >> 7)).to_array();
+    direct | mirrored.swap_bytes()
 }
 
 #[inline(always)]
-fn ray_flips(player: Lanes, opponent: Lanes, ray: Lanes) -> Lanes {
+fn ray_fill(player: Lanes, opponent: Lanes, ray: Lanes) -> Lanes {
     let one = Lanes::splat(1);
     // Carry through opponent discs to find the first blocker on each ray.
     let outflank = ((opponent | !ray) + one) & player & ray;
-    outflank.saturating_sub(one) & ray
+    outflank.saturating_sub(one)
 }
 
 const fn rays() -> [[Lanes; 2]; 64] {
@@ -424,6 +419,71 @@ fn transform(mut bits: u64, symmetry: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitboards_match_coordinate_reference() {
+        fn reference(board: Board, square: Square) -> u64 {
+            let file = (square.0 % 8) as i32;
+            let rank = (square.0 / 8) as i32;
+            let mut flipped = 0;
+            for (df, dr) in [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ] {
+                let (mut f, mut r) = (file + df, rank + dr);
+                let mut run = 0;
+                while (0..8).contains(&f) && (0..8).contains(&r) {
+                    let bit = 1 << (8 * r + f);
+                    if board.opponent & bit == 0 {
+                        if board.player & bit != 0 {
+                            flipped |= run;
+                        }
+                        break;
+                    }
+                    run |= bit;
+                    f += df;
+                    r += dr;
+                }
+            }
+            flipped
+        }
+
+        let mut seed = 0x52ca_f315_42d3_7af1u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..512 {
+            let player = random() & random();
+            let board = Board {
+                player,
+                opponent: random() & !player,
+            };
+            let empty = !(board.player | board.opponent);
+            let (own, other) = board.moves_both();
+            for (board, moves) in [(board, own), (board.passed(), other)] {
+                let mut expected_moves = 0;
+                for square in squares(empty) {
+                    let flipped = reference(board, square);
+                    assert_eq!(board.flips(square), flipped, "{board:?} {square}");
+                    if flipped != 0 {
+                        expected_moves |= square.bit();
+                    }
+                }
+                assert_eq!(moves, expected_moves);
+                assert_eq!(board.moves(), expected_moves);
+                assert_eq!(board.has_moves(), expected_moves != 0);
+            }
+        }
+    }
 
     #[test]
     fn move_flips_and_symmetries_use_islay_square_order() {

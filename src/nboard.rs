@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pentimento::board::{Action, Board, Color, Square};
 use pentimento::perft::Rule;
-use pentimento::search::{self, Limits, MAX_THREADS, TERMINAL_UNIT};
+use pentimento::search::{self, Limits, MAX_THREADS};
 use pentimento::solver;
 use pentimento::tt::{MAX_HASH_MIB, TranspositionTable};
 
@@ -204,7 +204,7 @@ fn think(
         && let Some(solution) = solver::solve_until(board, deadline, stop)
     {
         let seconds = start.elapsed().as_secs_f64();
-        let score = f64::from(solution.margin);
+        let score = solution.margin;
         let action = action_text(solution.action);
         let depth = 64 - board.count();
         emit(format_args!("nodestats {} {seconds:.3}", solution.nodes));
@@ -212,7 +212,7 @@ fn think(
             "status depth {depth}@{}",
             search::Selectivity::Exact
         ));
-        emit(format_args!("=== {action}/{score:.2}/{seconds:.3}"));
+        emit(format_args!("=== {action}/{score}/{seconds:.3}"));
         return;
     }
     if stop.load(Ordering::Relaxed) {
@@ -251,7 +251,7 @@ fn think(
         table,
         threads,
         |iteration| {
-            let eval = in_discs(iteration.score);
+            let eval = search::score_in_discs(iteration.score).clamp(-64, 64);
             score = Some(eval);
             let depth = iteration.depth;
             let selectivity = iteration.selectivity;
@@ -273,13 +273,13 @@ fn think(
                     iteration.nodes,
                     start.elapsed().as_secs_f64()
                 ));
-                emit(format_args!("search {pv} {eval:.2} 0 {}", iteration.depth));
+                emit(format_args!("search {pv} {eval} 0 {}", iteration.depth));
             }
         },
     );
     if !hint && let Some(action) = action {
         let action = action_text(action);
-        let score = score.map_or_else(String::new, |score| format!("{score:.2}"));
+        let score = score.map_or_else(String::new, |score| score.to_string());
         emit(format_args!(
             "=== {action}/{score}/{:.3}",
             start.elapsed().as_secs_f64()
@@ -291,16 +291,6 @@ fn send(args: fmt::Arguments<'_>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{args}")?;
     out.flush()
-}
-
-fn in_discs(score: i32) -> f64 {
-    // The fitted evaluation uses eight units per disc. Terminal scores use a separate scale.
-    let unit = if score.abs() >= TERMINAL_UNIT {
-        TERMINAL_UNIT
-    } else {
-        8
-    };
-    (f64::from(score) / f64::from(unit)).clamp(-64.0, 64.0)
 }
 
 fn action_text(action: Action) -> String {

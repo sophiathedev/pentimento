@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
 use pentimento::board::{Board, Color, Square, squares};
-use pentimento::eval::evaluate;
+use pentimento::eval::{evaluate, model_score_in_discs};
 use pentimento::perft::{PerftMode, Rule, divide_with_mode};
 use pentimento::search::{DEFAULT_THREADS, MAX_THREADS};
 use pentimento::solver;
@@ -160,7 +160,7 @@ impl Uci {
             ["eval"] => writeln!(
                 out,
                 "info string heuristic {:+}",
-                evaluate(self.board, self.board.moves())
+                model_score_in_discs(evaluate(self.board, self.board.moves()))
             )?,
             ["d" | "display" | "board"] => self.display(out)?,
             ["stop"] => {
@@ -279,7 +279,7 @@ impl Uci {
             "game over".to_owned()
         };
         let key = zobrist_key(self.board, self.side, self.rule);
-        let score = evaluate(self.board, moves);
+        let score = model_score_in_discs(evaluate(self.board, moves));
         let info = [
             format!("FEN: {diagram} {side}"),
             format!("Zobrist key: 0x{key:016X}"),
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(out, b"info error: illegal move 'h8'\n");
         out.clear();
         uci.command(&["eval"], &mut out)?;
-        let score = evaluate(previous.0, previous.0.moves());
+        let score = model_score_in_discs(evaluate(previous.0, previous.0.moves()));
         assert_eq!(out, format!("info string heuristic {score:+}\n").as_bytes());
         Ok(())
     }

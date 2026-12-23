@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::{Action, Board, Color, Square, squares};
-use crate::eval::{CORNERS, difference, evaluate, evaluate_with_moves, neighbors};
+use crate::eval::{
+    CORNERS, MODEL_UNITS_PER_DISC, difference, evaluate, evaluate_with_moves, model_score_in_discs,
+    neighbors,
+};
 use crate::perft::Rule;
 use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, SearchTable, TranspositionTable};
 
@@ -14,8 +17,8 @@ pub use ybwc::{DEFAULT_THREADS, MAX_THREADS, search_with_threads};
 const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
 const ASPIRATION_MIN_DEPTH: u8 = 5;
-const ASPIRATION_MARGIN: i32 = 56;
-const ASPIRATION_LATEST_MARGIN: i32 = 40;
+const ASPIRATION_MARGIN: i32 = 7;
+const ASPIRATION_LATEST_MARGIN: i32 = 5;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
 const MOBILITY_CACHE_CAPACITY: usize = 16;
 const CORNER_REPLY_PENALTY: u32 = 2;
@@ -27,14 +30,14 @@ const LMR_FIRST_MOVE: usize = 3;
 const CONTINUATION_LIMIT: i32 = 1_024;
 const CONTINUATION_MIN_SCORE: i16 = 24;
 const ADAPTIVE_LMR_MIN_EMPTIES: u32 = 24;
-const DEEP_LMR_OPENING_MARGIN: i32 = 20;
-const DEEP_LMR_MARGIN: i32 = 32;
+const DEEP_LMR_OPENING_MARGIN: i32 = 3;
+const DEEP_LMR_MARGIN: i32 = 4;
 const ROOT_LMR_MIN_DEPTH: u8 = 10;
 const ROOT_LMR_FIRST_MOVE: usize = 3;
-const ROOT_LMR_MARGIN: i32 = 12;
+const ROOT_LMR_MARGIN: i32 = 2;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
-const PV_LMR_MARGIN: i32 = 28;
+const PV_LMR_MARGIN: i32 = 4;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
@@ -42,11 +45,25 @@ const MULTI_PROBCUT_MAX_DEPTH: u8 = 13;
 const ETC_MIN_DEPTH: u8 = 7;
 const SINGULAR_MIN_DEPTH: u8 = 8;
 const SINGULAR_MAX_PLY: usize = 2;
-const SINGULAR_MARGIN: i32 = 32;
+const SINGULAR_MARGIN: i32 = 4;
 const DEEP_TT_MARGIN: i32 = 16;
 const DEEP_TT_ODD_MARGIN: i32 = 32;
 const TT_PREFETCH_MIN_DEPTH: u8 = 6;
 pub const TERMINAL_UNIT: i32 = 1_000;
+
+/// Decode the whole-disc score for protocols and training labels.
+pub fn score_in_discs(score: i32) -> i32 {
+    if score.abs() >= TERMINAL_UNIT {
+        score / TERMINAL_UNIT
+    } else {
+        score
+    }
+}
+
+// Margins fitted in model units round up when used in whole-disc search.
+fn margin_in_discs(units: i32) -> i32 {
+    (units + MODEL_UNITS_PER_DISC - 1) / MODEL_UNITS_PER_DISC
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selectivity {
@@ -82,6 +99,7 @@ pub struct Iteration {
     /// False when a verified root move is reported from an interrupted iteration.
     pub complete: bool,
     pub seldepth: usize,
+    /// Whole discs, with nonzero proven terminal margins encoded using `TERMINAL_UNIT`.
     pub score: i32,
     pub nodes: u64,
     pub time: Duration,
@@ -600,7 +618,11 @@ impl<'a, T: SearchTable> Search<'a, T> {
             return Some(terminal(board));
         }
         if !quiescence || moves & CORNERS == 0 {
-            return Some(evaluate_with_moves(board, moves, opponent_moves));
+            return Some(model_score_in_discs(evaluate_with_moves(
+                board,
+                moves,
+                opponent_moves,
+            )));
         }
         self.search_horizon_moves(board, moves, false, ply, alpha, beta)
     }
@@ -740,7 +762,9 @@ impl<'a, T: SearchTable> Search<'a, T> {
             if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
                 let margin = probcut_margin(empties, depth);
                 let probe_beta = beta + margin;
-                if probe_beta < TERMINAL_UNIT && evaluate(board, moves) >= beta + margin / 2 {
+                if probe_beta < TERMINAL_UNIT
+                    && model_score_in_discs(evaluate(board, moves)) >= beta + (margin + 1) / 2
+                {
                     // Match leaf parity. Depth 2–3 is below both LMR and ProbCut.
                     let probe_depth = 2 + depth % 2;
                     // Keep the static leaf scores used to set the ProbCut margins.
@@ -824,7 +848,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
         {
             let verify = (depth / 2).min(6);
             let verify = verify - ((verify ^ hit.depth) & 1);
-            let threshold = hit.score - SINGULAR_MARGIN - i32::from(depth);
+            let threshold = hit.score - SINGULAR_MARGIN - margin_in_discs(i32::from(depth));
             let alternatives = moves ^ hit.best().bit();
             self.alternatives_below(position, alternatives, verify, ply, threshold)?
                 .then_some(hit.best())
@@ -993,11 +1017,11 @@ fn deeper_tt_cutoff(hit: Entry, depth: u8, alpha: i32, beta: i32) -> Option<i32>
     }
     // A change in leaf parity needs more slack than an even depth gap.
     let gap = hit.depth - depth;
-    let margin = if gap.is_multiple_of(2) {
+    let margin = margin_in_discs(if gap.is_multiple_of(2) {
         DEEP_TT_MARGIN + 4 * i32::from(gap - 2)
     } else {
         DEEP_TT_ODD_MARGIN + 4 * i32::from(gap - 1)
-    };
+    });
     if matches!(hit.bound(), Bound::Exact | Bound::Lower) && hit.score >= beta + margin {
         Some(beta)
     } else if matches!(hit.bound(), Bound::Exact | Bound::Upper) && hit.score <= alpha - margin {
@@ -1018,7 +1042,7 @@ fn probcut_margin(empties: u32, depth: u8) -> i32 {
     } else {
         deep_margin
     };
-    phase_margin + 8 * i32::from(depth.saturating_sub(10))
+    margin_in_discs(phase_margin) + i32::from(depth.saturating_sub(10))
 }
 
 fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
@@ -1027,7 +1051,8 @@ fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
         32..=43 => 88,
         _ => 112,
     };
-    phase_margin + 8 * i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH))
+    // This probe only chooses an ordering move, so keep it below the cutoff threshold.
+    phase_margin / MODEL_UNITS_PER_DISC + i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH))
 }
 
 fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> {
@@ -1041,7 +1066,9 @@ fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> 
         32..=43 => (64, 64),
         _ => (96, 96),
     };
-    (scout_gap >= scout_floor).then_some(margin + 4 * i32::from(depth.saturating_sub(11)))
+    (scout_gap >= margin_in_discs(scout_floor)).then_some(margin_in_discs(
+        margin + 4 * i32::from(depth.saturating_sub(11)),
+    ))
 }
 
 fn first_reduced_move(depth: u8, pv_node: bool, ply: usize) -> Option<usize> {
@@ -1242,7 +1269,7 @@ mod tests {
             };
         }
         if depth == 0 {
-            return evaluate(board, moves);
+            return model_score_in_discs(evaluate(board, moves));
         }
         squares(moves)
             .map(|square| -reference(board.play(square), depth - 1))
@@ -1600,13 +1627,13 @@ mod tests {
         table.store(position, 6, 0, square, Bound::Exact);
         let mut hit = table.get(position).unwrap();
         for (score, bound, alpha, expected) in [
-            (32, Bound::Lower, 15, Some(16)),
-            (31, Bound::Lower, 15, None),
-            (32, Bound::Upper, 15, None),
-            (-32, Bound::Upper, -16, Some(-16)),
-            (-31, Bound::Upper, -16, None),
-            (-32, Bound::Exact, -16, Some(-16)),
-            (TERMINAL_UNIT, Bound::Exact, 15, None),
+            (4, Bound::Lower, 1, Some(2)),
+            (3, Bound::Lower, 1, None),
+            (4, Bound::Upper, 1, None),
+            (-4, Bound::Upper, -2, Some(-2)),
+            (-3, Bound::Upper, -2, None),
+            (-4, Bound::Exact, -2, Some(-2)),
+            (TERMINAL_UNIT, Bound::Exact, 1, None),
         ] {
             hit.score = score;
             hit.set_bound(bound);
@@ -1614,10 +1641,10 @@ mod tests {
             assert_eq!(deeper_tt_cutoff(hit, 5, alpha, alpha + 1), None);
             assert_eq!(deeper_tt_cutoff(hit, 6, alpha, alpha + 1), None);
         }
-        hit.score = 48;
+        hit.score = 6;
         hit.set_bound(Bound::Lower);
-        assert_eq!(deeper_tt_cutoff(hit, 5, 15, 16), Some(16));
-        assert_eq!(deeper_tt_cutoff(hit, 5, 16, 17), None);
+        assert_eq!(deeper_tt_cutoff(hit, 5, 1, 2), Some(2));
+        assert_eq!(deeper_tt_cutoff(hit, 5, 2, 3), None);
     }
 
     #[test]
@@ -1686,12 +1713,12 @@ mod tests {
 
     #[test]
     fn multi_probcut_extends_to_depth_eight_with_phase_margins() {
-        for (empties, floor, margin) in [(44, 28, 48), (32, 64, 64), (24, 96, 96)] {
+        for (empties, floor, margin) in [(44, 4, 6), (32, 8, 8), (24, 12, 12)] {
             assert_eq!(multi_probcut_margin(empties, 8, floor - 1), None);
             assert_eq!(multi_probcut_margin(empties, 8, floor), Some(margin));
         }
         for depth in [7, 9] {
-            assert_eq!(multi_probcut_margin(44, depth, 28), None);
+            assert_eq!(multi_probcut_margin(44, depth, 4), None);
         }
     }
 
@@ -1702,10 +1729,10 @@ mod tests {
         let probe_position = position.without_quiescence();
         let best = squares(board.moves()).next().unwrap();
         let depth = PROBCUT_MIN_DEPTH;
-        let beta = -200;
+        let beta = -25;
         let probe_beta = beta + probcut_margin(60, depth);
-        assert_eq!(probe_beta, beta + 56);
-        assert_eq!(probcut_margin(60, depth + 1), 64);
+        assert_eq!(probe_beta, beta + 7);
+        assert_eq!(probcut_margin(60, depth + 1), 8);
         let mut table = TranspositionTable::new(1).unwrap();
         let mut search = Search {
             rule: Rule::Othello,
@@ -1750,7 +1777,7 @@ mod tests {
         assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
 
         let depth = MULTI_PROBCUT_MIN_DEPTH;
-        let beta = -64;
+        let beta = -8;
         let threshold = beta + probcut_margin(60, depth);
         let verify_beta = beta + probcut_verification_margin(60, depth);
         search
@@ -1793,7 +1820,7 @@ mod tests {
         assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), None);
 
         let board = Board::from_diagram(
-            "--------------------XO-----OX------OXX-----OOO-----X-O----------",
+            "------------O---OOO-O-----OXO-----OOO-----X-O----XXX------------",
             Color::Black,
         )
         .unwrap();
@@ -1804,7 +1831,8 @@ mod tests {
         let margin = probcut_margin(empties, depth);
         let verify_margin = probcut_verification_margin(empties, depth);
         let shallow = search.negamax(probe_position, 2, 0, -INF, INF).unwrap();
-        let beta = (evaluate(board, board.moves()) - margin / 2).min(shallow - verify_margin);
+        let beta = (model_score_in_discs(evaluate(board, board.moves())) - (margin + 1) / 2)
+            .min(shallow - verify_margin);
         let best = search.table.get(probe_position).unwrap().best();
         search
             .table
@@ -1813,7 +1841,12 @@ mod tests {
             .negamax(probe_position, 2, 0, beta + margin - 1, beta + margin)
             .unwrap();
         assert!((beta + verify_margin..beta + margin).contains(&first));
-        assert!(search.negamax(position, depth, 0, beta - 1, beta).unwrap() < beta);
+        let value = search.negamax(position, depth, 0, beta - 1, beta).unwrap();
+        assert!(
+            value < beta,
+            "score {value}, beta {beta}, scout {first}, full-depth entry {:?}",
+            search.table.get(position).map(|hit| (hit.depth, hit.score))
+        );
         let deep = search.table.get(position).unwrap();
         assert_eq!(deep.depth, depth);
         assert!(matches!(deep.bound(), Bound::Upper));
@@ -2020,7 +2053,7 @@ mod tests {
 
         for extends in [false, true] {
             let threshold = alternative_score + i32::from(extends);
-            let hit_score = threshold + SINGULAR_MARGIN + i32::from(depth);
+            let hit_score = threshold + SINGULAR_MARGIN + margin_in_discs(i32::from(depth));
             let mut table = TranspositionTable::new(1).unwrap();
             table.store(position, depth - 1, hit_score, preferred, Bound::Lower);
             let mut search = Search {
@@ -2069,20 +2102,20 @@ mod tests {
     #[test]
     fn aspiration_uses_the_previous_scores_at_matching_parity() {
         assert_eq!(
-            aspiration_window(5, [Some(-25), Some(40), Some(10), Some(20)]),
-            [-65, 145]
+            aspiration_window(5, [Some(-3), Some(5), Some(1), Some(3)]),
+            [-8, 18]
         );
         assert_eq!(
-            aspiration_window(6, [Some(25), Some(15), Some(40), Some(-65)]),
-            [-65, 95]
+            aspiration_window(6, [Some(3), Some(2), Some(5), Some(-8)]),
+            [-8, 12]
         );
         assert_eq!(
-            aspiration_window(7, [Some(30), Some(40), Some(15), Some(-100)]),
-            [-72, 152]
+            aspiration_window(7, [Some(4), Some(5), Some(2), Some(-13)]),
+            [-9, 19]
         );
         assert_eq!(
-            aspiration_window(5, [Some(10), Some(TERMINAL_UNIT), None, None]),
-            [-46, 66]
+            aspiration_window(5, [Some(1), Some(TERMINAL_UNIT), None, None]),
+            [-6, 8]
         );
         assert_eq!(
             aspiration_window(5, [Some(TERMINAL_UNIT), Some(30), None, None]),
@@ -2169,14 +2202,14 @@ mod tests {
 
     #[test]
     fn timed_search_keeps_a_verified_root_improvement_on_interruption() {
-        let board = ["f5", "d6", "c3", "f4", "e6", "f7", "e7", "f3"]
+        let board = ["f5", "f4", "g3", "g4", "f3", "e6", "f6", "g6"]
             .into_iter()
             .fold(Board::start(), |board, square| {
                 board.play(Square::parse(square).unwrap())
             });
         assert_eq!(board.count(), 12);
-        let incumbent = Action::Play(Square::parse("d3").unwrap());
-        let challenger = Action::Play(Square::parse("e3").unwrap());
+        let incumbent = Action::Play(Square::parse("h3").unwrap());
+        let challenger = Action::Play(Square::parse("d7").unwrap());
         let run = |nodes, time| {
             let mut seen = Vec::new();
             let action = search_with_table(
@@ -2200,10 +2233,10 @@ mod tests {
             (action, seen)
         };
         let time = Some(Duration::from_secs(5));
-        let (action, seen) = run(252, time);
+        let (action, seen) = run(338, time);
         assert_eq!(action, Some(challenger));
         assert_eq!(seen[1..], [(2, true, incumbent), (3, false, challenger)]);
-        for (nodes, time) in [(60, time), (252, None)] {
+        for (nodes, time) in [(60, time), (338, None)] {
             let (action, seen) = run(nodes, time);
             assert_eq!(action, Some(incumbent));
             assert_eq!(seen.last(), Some(&(2, true, incumbent)));
@@ -2218,29 +2251,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(board.count(), 12);
-        let mut final_result = None;
-        let action = search_with_table(
-            board,
-            Color::Black,
-            Rule::Othello,
-            Limits {
-                depth: ROOT_LMR_MIN_DEPTH,
-                nodes: None,
-                time: None,
-                soft_time: None,
-                root_moves: None,
-            },
-            &AtomicBool::new(false),
-            &mut TranspositionTable::new(1).unwrap(),
-            |info| final_result = Some(info),
-        );
-        let info = final_result.unwrap();
-        let best = Action::Play(Square::parse("e3").unwrap());
+        let run = |root_moves| {
+            let mut final_result = None;
+            let action = search_with_table(
+                board,
+                Color::Black,
+                Rule::Othello,
+                Limits {
+                    depth: ROOT_LMR_MIN_DEPTH,
+                    nodes: None,
+                    time: None,
+                    soft_time: None,
+                    root_moves,
+                },
+                &AtomicBool::new(false),
+                &mut TranspositionTable::new(1).unwrap(),
+                |info| final_result = Some(info),
+            );
+            (action.unwrap(), final_result.unwrap())
+        };
+        let (action, info) = run(None);
+        let Action::Play(best) = action else {
+            panic!("expected a principal move");
+        };
+        let (_, full_depth) = run(Some(best.bit()));
         assert!(info.complete);
         assert_eq!(info.selectivity, Selectivity::MultiProbCut95);
-        assert_eq!((info.depth, info.score), (ROOT_LMR_MIN_DEPTH, 46));
-        assert_eq!(info.pv.first(), Some(&best));
-        assert_eq!(action, Some(best));
+        assert_eq!(info.depth, ROOT_LMR_MIN_DEPTH);
+        assert_eq!(info.score, full_depth.score);
+        assert_eq!(info.pv.first(), Some(&action));
     }
 
     #[test]

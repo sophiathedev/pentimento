@@ -7,9 +7,9 @@ use pentimento::eval::patterns::{
     STATES, WEIGHTS_PER_PHASE, corner_2x5_indices, edge_x_indices, indices, inner_line_indices,
     model_phase, third_line_indices,
 };
-use pentimento::eval::{evaluate, evaluate_handcrafted, evaluation_terms};
+use pentimento::eval::{MODEL_UNITS_PER_DISC, evaluate, evaluate_handcrafted, evaluation_terms};
 use pentimento::perft::Rule;
-use pentimento::search::{Limits, TERMINAL_UNIT, search_with_table};
+use pentimento::search::{Limits, score_in_discs, search_with_table};
 use pentimento::solver;
 use pentimento::tt::TranspositionTable;
 use std::collections::HashSet;
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const EXACT_EMPTIES: u32 = 10;
 const TEACHER_EXACT_EMPTIES: u32 = 11;
-const DISC_UNIT: i16 = 8;
+const DISC_UNIT: i16 = MODEL_UNITS_PER_DISC as i16;
 const EPOCHS: usize = 12;
 const BLENDS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 const PRIOR: &[u8; PHASES * WEIGHTS_PER_PHASE] = include_bytes!("../src/eval/patterns-v2.bin");
@@ -370,11 +370,7 @@ fn label_moves(
                     table,
                     |iteration| score = iteration.score,
                 );
-                if score.abs() >= TERMINAL_UNIT {
-                    (score / TERMINAL_UNIT) as i16 * DISC_UNIT
-                } else {
-                    score as i16
-                }
+                score_in_discs(score) as i16 * DISC_UNIT
             };
             sample(child, child.moves(), target, family, map)
         })

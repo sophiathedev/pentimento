@@ -1,6 +1,14 @@
 use crate::board::Board;
 pub mod patterns;
 
+pub const MODEL_UNITS_PER_DISC: i32 = 8;
+
+/// Round the total model score to whole discs, with symmetric rounding for both sides.
+pub fn model_score_in_discs(score: i32) -> i32 {
+    let half = MODEL_UNITS_PER_DISC / 2;
+    (score + if score < 0 { -half } else { half }) / MODEL_UNITS_PER_DISC
+}
+
 pub(crate) const CORNERS: u64 = 0x8100_0000_0000_0081;
 const X_SQUARES: u64 = 0x0042_0000_0000_4200;
 const A_FILE: u64 = 0x0101_0101_0101_0101;
@@ -21,7 +29,7 @@ pub const BASE_WEIGHTS: [i32; 8] = [
     0,
 ];
 mod phase_weights;
-use phase_weights::PHASE_WEIGHTS;
+pub use phase_weights::PHASE_WEIGHTS;
 
 pub(crate) fn difference(player: u64, opponent: u64) -> i32 {
     player.count_ones() as i32 - opponent.count_ones() as i32
@@ -38,7 +46,7 @@ fn exposed_x_squares(empty: u64) -> u64 {
     ((corners << 9) | (corners << 7) | (corners >> 9) | (corners >> 7)) & X_SQUARES
 }
 
-/// Static score from the side to move. `moves` is that side's legal move mask.
+/// Static score in model units from the side to move. `moves` is that side's legal move mask.
 pub fn evaluate(board: Board, moves: u64) -> i32 {
     evaluate_with_moves(board, moves, board.passed().moves())
 }
@@ -173,6 +181,14 @@ fn handcrafted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_model_totals_symmetrically() {
+        for (raw, discs) in [(0, 0), (3, 0), (4, 1), (11, 1), (12, 2)] {
+            assert_eq!(model_score_in_discs(raw), discs);
+            assert_eq!(model_score_in_discs(-raw), -discs);
+        }
+    }
 
     #[test]
     fn phase_eval_matches_the_shared_terms() {

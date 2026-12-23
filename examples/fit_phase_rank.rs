@@ -1,9 +1,10 @@
 //! Fit phase weights from pairwise search labels.
 //! cargo run --release --example fit_phase_rank -- GAMES DEPTH SEED THREADS XOT OUTPUT
-//! Use BASE_WEIGHTS for all engine phases when reproducing the original teacher.
 
 use pentimento::board::{Board, Color, Square, squares};
-use pentimento::eval::{BASE_WEIGHTS, evaluate, evaluation_terms, patterns};
+use pentimento::eval::{
+    MODEL_UNITS_PER_DISC, PHASE_WEIGHTS, evaluate, evaluation_terms, model_score_in_discs, patterns,
+};
 use pentimento::perft::Rule;
 use pentimento::search::{Limits, TERMINAL_UNIT, search_with_table};
 use pentimento::tt::TranspositionTable;
@@ -15,6 +16,7 @@ const TUNED: [usize; 5] = [0, 1, 2, 4, 5];
 const MIN_GAP: i32 = 16;
 const TEMPERATURE: f64 = 48.0;
 const XOT_COUNT: usize = 160;
+const BASELINE_MARGIN: f64 = 0.0005;
 
 struct Rng(u64);
 
@@ -59,10 +61,15 @@ fn advance(board: Board, rng: &mut Rng) -> Option<Board> {
 
 fn game_positions(game: usize, seed: u64) -> Vec<Board> {
     let mut rng = Rng(seed ^ (game as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
-    let targets = [50 + rng.pick(7) as u32, 33 + rng.pick(15) as u32];
+    let targets = [
+        50 + rng.pick(7) as u32,
+        33 + rng.pick(15) as u32,
+        17 + rng.pick(15) as u32,
+        9 + rng.pick(7) as u32,
+    ];
     let mut positions = Vec::with_capacity(targets.len());
     let mut board = Board::start();
-    while 64 - board.count() >= targets[1] {
+    while 64 - board.count() >= targets[3] {
         if targets.contains(&(64 - board.count())) && board.moves().count_ones() >= 2 {
             positions.push(board);
         }
@@ -102,8 +109,8 @@ fn xot_positions(path: &str, seed: u64) -> Result<Vec<Board>, Box<dyn Error>> {
             }
             board = board.play(square);
         }
-        for step in 0..=8 {
-            if (step == 0 || step == 8)
+        while 64 - board.count() >= 13 {
+            if matches!(64 - board.count(), 52 | 44 | 28 | 13)
                 && board.moves().count_ones() >= 2
                 && positions.insert(board.canonical())
             {
@@ -155,10 +162,14 @@ fn label(board: Board, depth: u8) -> Position {
                 |iteration| score = Some(iteration.score),
             );
             let score = score?;
-            (score.abs() < TERMINAL_UNIT).then(|| Move {
+            Some(Move {
                 terms: terms.map(|value| -value),
                 pattern: -pattern,
-                teacher: -score,
+                teacher: if score.abs() >= TERMINAL_UNIT {
+                    -score / TERMINAL_UNIT * MODEL_UNITS_PER_DISC
+                } else {
+                    -score * MODEL_UNITS_PER_DISC
+                },
             })
         })
         .collect();
@@ -201,13 +212,15 @@ fn label_set(boards: &[Board], depth: u8, threads: usize) -> Vec<Position> {
     })
 }
 
-struct Pair {
+struct Pair<'a> {
+    better: &'a Move,
+    worse: &'a Move,
     terms: [f64; 8],
     pattern: f64,
     weight: f64,
 }
 
-fn pairs(data: &[Position], phase: usize) -> Vec<Pair> {
+fn pairs(data: &[Position], phase: usize) -> Vec<Pair<'_>> {
     let mut pairs = Vec::new();
     for position in data.iter().filter(|p| p.phase == phase) {
         let start = pairs.len();
@@ -216,6 +229,8 @@ fn pairs(data: &[Position], phase: usize) -> Vec<Pair> {
                 let gap = better.teacher - worse.teacher;
                 if gap >= MIN_GAP {
                     pairs.push(Pair {
+                        better,
+                        worse,
                         terms: std::array::from_fn(|i| f64::from(better.terms[i] - worse.terms[i])),
                         pattern: f64::from(better.pattern - worse.pattern),
                         weight: f64::from(gap.min(64)) / 32.0,
@@ -231,7 +246,7 @@ fn pairs(data: &[Position], phase: usize) -> Vec<Pair> {
     pairs
 }
 
-fn logits(pair: &Pair, weights: &[f64; 8]) -> f64 {
+fn logits(pair: &Pair<'_>, weights: &[f64; 8]) -> f64 {
     (pair.pattern
         + pair
             .terms
@@ -242,18 +257,35 @@ fn logits(pair: &Pair, weights: &[f64; 8]) -> f64 {
         / TEMPERATURE
 }
 
-fn loss(data: &[Pair], weights: &[i32; 8]) -> f64 {
-    let weights = weights.map(f64::from);
+fn score(mv: &Move, weights: &[i32; 8]) -> i32 {
+    model_score_in_discs(
+        mv.pattern
+            + mv.terms
+                .iter()
+                .zip(weights)
+                .map(|(a, b)| a * b)
+                .sum::<i32>(),
+    )
+}
+
+fn loss(data: &[Pair<'_>], weights: &[i32; 8]) -> f64 {
     data.iter()
-        .map(|p| p.weight * (-logits(p, &weights)).exp().ln_1p())
+        .map(|p| {
+            let gap = score(p.better, weights) - score(p.worse, weights);
+            p.weight
+                * (-f64::from(gap * MODEL_UNITS_PER_DISC) / TEMPERATURE)
+                    .exp()
+                    .ln_1p()
+        })
         .sum()
 }
 
-fn fit(data: &[Pair], validation: &[Pair]) -> [i32; 8] {
+fn fit(data: &[Pair<'_>], validation: &[Pair<'_>], prior: [i32; 8]) -> [i32; 8] {
     if data.is_empty() || validation.is_empty() {
-        return BASE_WEIGHTS;
+        return prior;
     }
-    let mut weights = BASE_WEIGHTS.map(f64::from);
+    // Optimize smooth logits before tuning integer weights against rounded scores.
+    let mut weights = prior.map(f64::from);
     let total: f64 = data.iter().map(|p| p.weight).sum();
     for _ in 0..160 {
         let mut grad = [0.0; 8];
@@ -264,34 +296,52 @@ fn fit(data: &[Pair], validation: &[Pair]) -> [i32; 8] {
             }
         }
         for i in TUNED {
-            let prior = f64::from(BASE_WEIGHTS[i]);
-            let slack = prior.abs() / 2.0;
-            weights[i] = (weights[i] + 16.0 * (grad[i] / total - 0.0005 * (weights[i] - prior)))
-                .clamp(prior - slack, prior + slack);
+            let base = f64::from(prior[i]);
+            let slack = base.abs() / 2.0;
+            weights[i] = (weights[i]
+                + 16.0 * (grad[i] / total - BASELINE_MARGIN * (weights[i] - base)))
+                .clamp(base - slack, base + slack);
         }
     }
-    [0.0, 0.25, 0.5, 0.75, 1.0]
+    let mut fitted = [0.0, 0.25, 0.5, 0.75, 1.0]
         .into_iter()
         .map(|blend| {
             std::array::from_fn(|i| {
-                let base = f64::from(BASE_WEIGHTS[i]);
+                let base = f64::from(prior[i]);
                 (base + blend * (weights[i] - base)).round() as i32
             })
         })
-        .min_by(|a, b| loss(validation, a).total_cmp(&loss(validation, b)))
-        .unwrap()
+        .min_by(|a, b| loss(data, a).total_cmp(&loss(data, b)))
+        .unwrap();
+    let mut fitted_loss = loss(data, &fitted);
+    for _ in 0..2 {
+        for i in TUNED {
+            for delta in [-1, 1] {
+                let mut trial = fitted;
+                trial[i] += delta;
+                if (trial[i] - prior[i]).abs() > (prior[i].abs() + 1) / 2 {
+                    continue;
+                }
+                let trial_loss = loss(data, &trial);
+                if trial_loss < fitted_loss {
+                    fitted = trial;
+                    fitted_loss = trial_loss;
+                }
+            }
+        }
+    }
+    [
+        prior,
+        std::array::from_fn(|i| (prior[i] + fitted[i]) / 2),
+        fitted,
+    ]
+    .into_iter()
+    .min_by(|a, b| loss(validation, a).total_cmp(&loss(validation, b)))
+    .unwrap()
 }
 
-fn report(data: &[Position], phase: usize, weights: &[i32; 8]) {
+fn report(data: &[Position], phase: usize, prior: &[i32; 8], weights: &[i32; 8]) {
     let data: Vec<_> = data.iter().filter(|p| p.phase == phase).collect();
-    let score = |mv: &Move, weights: &[i32; 8]| {
-        mv.pattern
-            + mv.terms
-                .iter()
-                .zip(weights)
-                .map(|(a, b)| a * b)
-                .sum::<i32>()
-    };
     let hits = |weights: &[i32; 8]| {
         data.iter()
             .filter(|pos| {
@@ -311,12 +361,12 @@ fn report(data: &[Position], phase: usize, weights: &[i32; 8]) {
             / data.len().max(1) as f64
     };
     eprintln!(
-        "XOT phase {phase}: n={} top-1 {} -> {} mean teacher regret {:.2} -> {:.2}",
+        "XOT phase {phase}: n={} top-1 {} -> {} mean teacher regret (discs) {:.2} -> {:.2}",
         data.len(),
-        hits(&BASE_WEIGHTS),
+        hits(prior),
         hits(weights),
-        regret(&BASE_WEIGHTS),
-        regret(weights)
+        regret(prior) / f64::from(MODEL_UNITS_PER_DISC),
+        regret(weights) / f64::from(MODEL_UNITS_PER_DISC)
     );
 }
 
@@ -358,28 +408,55 @@ fn main() -> Result<(), Box<dyn Error>> {
     let train = label_set(&train, depth, threads);
     let validation = label_set(&validation, depth, threads);
     let xot = label_set(&xot, depth, threads);
-    let mut weights = [BASE_WEIGHTS; patterns::PHASES];
-    for (phase, phase_weights) in weights.iter_mut().enumerate().skip(2) {
+    let mut weights = PHASE_WEIGHTS;
+    for (phase, phase_weights) in weights.iter_mut().enumerate() {
+        let prior = *phase_weights;
         let train = pairs(&train, phase);
         let validation = pairs(&validation, phase);
-        *phase_weights = fit(&train, &validation);
+        *phase_weights = fit(&train, &validation, prior);
         eprintln!(
             "phase {phase}: {} train pairs, {} validation pairs, loss {:.2} -> {:.2}, weights {:?}",
             train.len(),
             validation.len(),
-            loss(&validation, &BASE_WEIGHTS),
+            loss(&validation, &prior),
             loss(&validation, phase_weights),
             phase_weights,
         );
-        report(&xot, phase, phase_weights);
+        report(&xot, phase, &prior, phase_weights);
     }
-    let mut source = String::from(
-        "use super::BASE_WEIGHTS;\n\npub(super) const PHASE_WEIGHTS: [[i32; 8]; 4] = [\n    BASE_WEIGHTS,\n    BASE_WEIGHTS,\n",
-    );
-    for phase in &weights[2..] {
+    let mut source = String::from("pub const PHASE_WEIGHTS: [[i32; 8]; 4] = [\n");
+    for phase in &weights {
         source.push_str(&format!("    {phase:?},\n"));
     }
     source.push_str("];\n");
     std::fs::write(output, source)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairwise_loss_uses_the_rounded_scores_of_both_moves() {
+        let loss_with_patterns = |better, worse| {
+            let data = [Position {
+                phase: 0,
+                moves: vec![
+                    Move {
+                        terms: [0; 8],
+                        pattern: better,
+                        teacher: MIN_GAP,
+                    },
+                    Move {
+                        terms: [0; 8],
+                        pattern: worse,
+                        teacher: 0,
+                    },
+                ],
+            }];
+            loss(&pairs(&data, 0), &[0; 8])
+        };
+        assert!(loss_with_patterns(4, 3) < loss_with_patterns(3, 2));
+    }
 }

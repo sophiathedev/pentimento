@@ -223,7 +223,7 @@ impl Worker {
                                         action_text(info.action),
                                         info.depth,
                                         info.selectivity,
-                                        info.score
+                                        search::score_in_discs(info.score)
                                     ));
                                     return;
                                 }
@@ -331,6 +331,7 @@ impl Control {
         pv: &[Action],
     ) {
         let time = elapsed.as_millis();
+        let score = search::score_in_discs(score);
         let nps = (u128::from(nodes) * 1_000_000_000)
             .checked_div(elapsed.as_nanos())
             .unwrap_or(0);

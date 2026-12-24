@@ -149,6 +149,7 @@ impl Session {
     }
 
     fn start(&mut self, hint: bool) -> io::Result<()> {
+        let start = Instant::now();
         let game = self.game;
         let depth = self.depth;
         let hash_mib = self.hash_mib;
@@ -159,7 +160,9 @@ impl Session {
         let thread = thread::Builder::new()
             .name("nboard-search".into())
             .spawn(move || {
-                think(game, depth, hash_mib, threads, hint, &cancel, &mut table);
+                think(
+                    game, depth, hash_mib, threads, hint, &cancel, &mut table, start,
+                );
                 table
             })?;
         self.worker = Some(Worker { stop, thread });
@@ -180,6 +183,7 @@ impl Drop for Session {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn think(
     game: Game,
     depth: Option<u8>,
@@ -188,19 +192,20 @@ fn think(
     hint: bool,
     stop: &AtomicBool,
     table: &mut Option<TranspositionTable>,
+    start: Instant,
 ) {
-    let start = Instant::now();
     let emit = |args: fmt::Arguments<'_>| {
         if !stop.load(Ordering::Relaxed) {
             let _ = send(args);
         }
     };
-    let (soft, hard) = if hint { (None, None) } else { game.budget() };
+    let budget = if hint { None } else { game.budget() };
+    let hard = budget.as_ref().map(|budget| budget.hard);
     let depth = depth.unwrap_or(if hard.is_some() { 64 } else { DEFAULT_DEPTH });
     let board = game.board;
-    if let Some(hard) = hard.filter(|time| *time >= Duration::from_millis(20))
-        && 64 - board.count() <= solver::MAX_EMPTIES
-        && let Some(deadline) = start.checked_add(hard / 2)
+    if let Some(exact) = budget.as_ref().map(|budget| budget.exact)
+        && exact >= Duration::from_millis(10)
+        && let Some(deadline) = start.checked_add(exact)
         && let Some(solution) = solver::solve_until(board, deadline, stop)
     {
         let seconds = start.elapsed().as_secs_f64();
@@ -218,13 +223,15 @@ fn think(
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let mut empty_table = TranspositionTable::default();
-    let table = if table.is_none()
-        && hard.is_some_and(|budget| {
-            budget.saturating_sub(start.elapsed()) < Duration::from_millis(25)
-        }) {
-        &mut empty_table
+    let mut temporary = if table.is_none() {
+        crate::temporary_hash(
+            hash_mib,
+            hard.map(|budget| budget.saturating_sub(start.elapsed())),
+        )
     } else {
+        None
+    };
+    let table = temporary.as_mut().unwrap_or_else(|| {
         table.get_or_insert_with(|| {
             TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
                 emit(format_args!(
@@ -233,7 +240,7 @@ fn think(
                 TranspositionTable::default()
             })
         })
-    };
+    });
     let elapsed = start.elapsed();
     let mut score = None;
     let action = search::search_with_threads(
@@ -243,7 +250,7 @@ fn think(
         Limits {
             depth,
             time: hard.map(|budget| budget.saturating_sub(elapsed)),
-            soft_time: soft.map(|budget| budget.saturating_sub(elapsed)),
+            soft_time: budget.map(|budget| budget.soft.saturating_sub(elapsed)),
             nodes: None,
             root_moves: None,
         },
@@ -419,17 +426,13 @@ impl Game {
         Ok(())
     }
 
-    fn budget(self) -> (Option<Duration>, Option<Duration>) {
-        let Some(clock) = self.clocks[self.side as usize] else {
-            return (None, None);
-        };
-        let moves_left = (64 - self.board.count()).div_ceil(2).max(1);
-        let available = clock.remaining.saturating_sub(Duration::from_millis(25));
-        let soft = (available / moves_left)
-            .saturating_add(clock.increment - clock.increment / 4)
-            .min(available);
-        let hard = soft.saturating_mul(2).min((available / 4).max(soft));
-        (Some(soft), Some(hard))
+    fn budget(self) -> Option<crate::game_clock::Budget> {
+        let clock = self.clocks[self.side as usize]?;
+        Some(crate::game_clock::allocate(
+            64 - self.board.count(),
+            clock.remaining,
+            clock.increment,
+        ))
     }
 }
 
@@ -493,7 +496,7 @@ mod tests {
         let diagram = format!("*O-{}", "*".repeat(61));
         let ggf = format!("(;GM[Othello]PC[FlipSight]TI[0:00]TY[8]BO[8 {diagram} O];)");
         let mut game = Game::parse(&ggf).unwrap();
-        assert_eq!(game.budget(), (None, None));
+        assert!(game.budget().is_none());
         assert_eq!(game.side, Color::White);
         assert!(game.board.can_pass());
         game.play("PA").unwrap();
@@ -509,23 +512,16 @@ mod tests {
     #[test]
     fn ggf_snapshot_budgets_each_turn_from_its_own_game_clock() {
         let game = Game::parse("(;GM[Othello]TB[180.025]TW[1.025];)").unwrap();
-        assert_eq!(
-            game.budget(),
-            (Some(Duration::from_secs(6)), Some(Duration::from_secs(12)))
-        );
+        let budget = game.budget().unwrap();
+        assert_eq!(budget.soft, Duration::from_millis(179_650) / 21);
+        assert_eq!(budget.hard, budget.soft * 2);
         let mut game = game;
         game.play("D3//1").unwrap();
-        assert_eq!(
-            game.budget(),
-            (
-                Some(Duration::from_secs(1) / 30),
-                Some(Duration::from_secs(1) / 15)
-            )
-        );
+        let budget = game.budget().unwrap();
+        assert_eq!(budget.soft, Duration::from_millis(650) / 21);
+        assert_eq!(budget.hard, budget.soft * 2);
         let exhausted = Game::parse("(;GM[Othello]TB[0]TW[180];)").unwrap();
-        assert_eq!(
-            exhausted.budget(),
-            (Some(Duration::ZERO), Some(Duration::ZERO))
-        );
+        let budget = exhausted.budget().unwrap();
+        assert_eq!((budget.soft, budget.hard), (Duration::ZERO, Duration::ZERO));
     }
 }

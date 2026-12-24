@@ -88,7 +88,7 @@ pub struct Limits {
     pub nodes: Option<u64>,
     /// Hard limit, checked during the search.
     pub time: Option<Duration>,
-    /// Stop between iterations once this budget is spent and the result is stable.
+    /// Target time for iterative deepening, adjusted between completed iterations.
     pub soft_time: Option<Duration>,
     pub root_moves: Option<u64>,
 }
@@ -195,6 +195,8 @@ fn iterative_deepening<'a>(
     };
     let mut scores = [None; 4];
     let mut stable_iterations = 0;
+    let mut previous_finish = Duration::ZERO;
+    let mut previous_cost = Duration::ZERO;
     for depth in 1..=max_depth {
         let window = aspiration_window(depth, scores);
         let (score, action, complete) =
@@ -212,11 +214,14 @@ fn iterative_deepening<'a>(
                 None => break,
             };
         let stable = action == best
-            && scores[0].is_some_and(|previous| score >= previous - ASPIRATION_MARGIN);
+            && scores[1]
+                .or(scores[0])
+                .is_some_and(|previous| score >= previous - 3);
         stable_iterations = if stable { stable_iterations + 1 } else { 0 };
         best = action;
         scores.rotate_right(1);
         scores[0] = Some(score);
+        let finished = search.start.elapsed();
         report(Iteration {
             depth,
             selectivity: if complete && depth == empties {
@@ -228,35 +233,60 @@ fn iterative_deepening<'a>(
             seldepth: search.seldepth,
             score,
             nodes: search.nodes,
-            time: search.start.elapsed(),
+            time: finished,
             action,
             hashfull: search.table.hashfull(),
             pv: search.pv[0].clone(),
         });
-        if !complete
-            || search.expired()
-            || (stable
-                && search.limits.soft_time.is_some_and(|limit| {
-                    let budget = if opening_clock {
-                        opening_soft_time(limit, stable_iterations)
-                    } else {
-                        limit
-                    };
-                    search.start.elapsed() >= budget
-                }))
-        {
+        if !complete || search.expired() {
             break;
+        }
+        if let Some(soft) = search.limits.soft_time {
+            let lead = match action {
+                Action::Play(square) if stable_iterations >= 4 => {
+                    let effort = search.root_effort[square.index()];
+                    let total: u64 = search.root_effort.iter().sum();
+                    effort >= 64 && effort >= total - total / 3
+                }
+                _ => false,
+            };
+            let target = adjusted_soft_time(soft, stable_iterations, opening_clock, lead);
+            let elapsed = search.start.elapsed();
+            let cost = finished - previous_finish;
+            if (depth >= 2 && elapsed >= target)
+                || (depth >= 5
+                    && stable_iterations >= 2
+                    && elapsed >= target - target / 4
+                    && search.limits.time.is_some_and(|hard| {
+                        estimate_next_iteration(cost, previous_cost) > hard.saturating_sub(elapsed)
+                    }))
+            {
+                break;
+            }
+            previous_finish = finished;
+            previous_cost = cost;
         }
     }
     Some(best)
 }
 
-fn opening_soft_time(budget: Duration, stable_iterations: u8) -> Duration {
-    match stable_iterations {
-        1 => budget.saturating_add(budget / 2),
-        5.. => budget - budget / 8,
+fn adjusted_soft_time(
+    budget: Duration,
+    stable_iterations: u8,
+    opening: bool,
+    lead: bool,
+) -> Duration {
+    match (stable_iterations, opening, lead) {
+        (0, _, _) | (1, true, _) => budget.saturating_add(budget / 2),
+        (1, false, _) => budget.saturating_add(budget / 4),
+        (4.., _, true) | (5.., true, _) => budget - budget / 8,
         _ => budget,
     }
+}
+
+fn estimate_next_iteration(last: Duration, previous: Duration) -> Duration {
+    // The next iteration shares leaf parity with the one before the last.
+    previous.saturating_mul(3).max(last)
 }
 
 #[cold]
@@ -2343,13 +2373,35 @@ mod tests {
     }
 
     #[test]
-    fn opening_soft_budget_prefers_a_sustained_best_move() {
+    fn clock_budget_extends_unstable_roots_and_saves_time_for_a_sustained_lead() {
         let soft = Duration::from_millis(240);
-        assert_eq!(opening_soft_time(soft, 1), Duration::from_millis(360));
-        assert_eq!(opening_soft_time(soft, 2), soft);
-        assert_eq!(opening_soft_time(soft, 4), soft);
-        assert_eq!(opening_soft_time(soft, 5), Duration::from_millis(210));
-        assert_eq!(opening_soft_time(Duration::ZERO, 1), Duration::ZERO);
+        assert_eq!(
+            adjusted_soft_time(soft, 0, false, false),
+            Duration::from_millis(360)
+        );
+        assert_eq!(
+            adjusted_soft_time(soft, 1, false, false),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            adjusted_soft_time(soft, 1, true, false),
+            Duration::from_millis(360)
+        );
+        assert_eq!(adjusted_soft_time(soft, 2, true, false), soft);
+        assert_eq!(adjusted_soft_time(soft, 4, false, false), soft);
+        assert_eq!(
+            adjusted_soft_time(soft, 4, false, true),
+            Duration::from_millis(210)
+        );
+    }
+
+    #[test]
+    fn next_iteration_estimate_uses_same_parity_and_last_cost() {
+        let estimate = |last, previous| {
+            estimate_next_iteration(Duration::from_millis(last), Duration::from_millis(previous))
+        };
+        assert_eq!(estimate(10, 8), Duration::from_millis(24));
+        assert_eq!(estimate(40, 8), Duration::from_millis(40));
     }
 
     #[test]

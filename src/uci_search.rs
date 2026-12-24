@@ -14,6 +14,7 @@ use pentimento::tt::TranspositionTable;
 pub struct Go {
     pub limits: Limits,
     pub infinite: bool,
+    proof_time: Duration,
 }
 
 pub enum Job {
@@ -22,26 +23,41 @@ pub enum Job {
 }
 
 pub fn plan(args: &[&str], board: Board, side: Color, rule: Rule) -> Result<Job, String> {
-    if rule == Rule::Othello && 64 - board.count() <= solver::MAX_EMPTIES {
+    let go = parse(args, board, side, rule)?;
+    if rule == Rule::Othello
+        && 64 - board.count() <= solver::MAX_EMPTIES
+        && go.limits.time.is_none()
+    {
         return Ok(Job::Exact);
     }
-    parse(args, board, side).map(Job::Negamax)
+    Ok(Job::Negamax(go))
 }
 
-fn timed_solver_budget(board: Board, rule: Rule, limits: &Limits) -> Option<Duration> {
+fn timed_solver_budget(board: Board, rule: Rule, go: &Go) -> Option<Duration> {
+    let limits = &go.limits;
     let empties = 64 - board.count();
-    if rule != Rule::Othello
-        || u32::from(limits.depth) < empties
-        || limits.nodes.is_some()
-        || limits.root_moves.is_some()
-    {
+    if rule != Rule::Othello || limits.nodes.is_some() || limits.root_moves.is_some() {
+        return None;
+    }
+    let hard = limits.time?;
+    let proof_limit = hard - hard / 4;
+    if empties <= solver::MAX_EMPTIES {
+        let budget = if go.proof_time.is_zero() {
+            proof_limit
+        } else {
+            go.proof_time.min(proof_limit)
+        };
+        return (budget >= Duration::from_millis(10)).then_some(budget);
+    }
+    if u32::from(limits.depth) < empties {
         return None;
     }
     let budget = match empties {
         solver::TIMED_MAX_EMPTIES => limits.soft_time? / 2,
         solver::SELECTIVE_MAX_EMPTIES => limits.soft_time.or(limits.time)? / 4,
         _ => return None,
-    };
+    }
+    .min(proof_limit);
     (budget >= Duration::from_millis(20)).then_some(budget)
 }
 
@@ -58,7 +74,7 @@ const OPTIONS: [&str; 10] = [
     "searchmoves",
 ];
 
-pub fn parse(args: &[&str], board: Board, side: Color) -> Result<Go, String> {
+fn parse(args: &[&str], board: Board, side: Color, rule: Rule) -> Result<Go, String> {
     let mut args = args.iter().copied().peekable();
     let mut depth = None;
     let mut nodes = None;
@@ -132,31 +148,51 @@ pub fn parse(args: &[&str], board: Board, side: Color) -> Result<Go, String> {
     }
 
     let clock_budget = clock.map(|clock| {
+        let increment = increment.unwrap_or(0);
+        if rule == Rule::Othello && movestogo.is_none() && movetime.is_none() {
+            let budget = crate::game_clock::allocate(
+                64 - board.count(),
+                Duration::from_millis(clock),
+                Duration::from_millis(increment),
+            );
+            return (budget.soft, budget.hard, budget.exact);
+        }
         let remaining =
             movestogo.unwrap_or_else(|| u64::from((64 - board.count()).div_ceil(2).max(1)));
-        let increment = increment.unwrap_or(0);
         let available = clock - (clock / 10).min(25);
         let soft = (clock / remaining)
             .saturating_add(increment - increment / 4)
             .min(available);
         let hard = soft.saturating_mul(2).min((clock / 4).max(soft));
-        (soft, hard)
+        (
+            Duration::from_millis(soft),
+            Duration::from_millis(hard),
+            Duration::ZERO,
+        )
     });
-    let (soft_time, time) = match (movetime, clock_budget) {
-        (Some(fixed), clock) => (None, Some(clock.map_or(fixed, |(soft, _)| fixed.min(soft)))),
-        (None, Some((soft, hard))) => (Some(soft), Some(hard)),
-        (None, None) => (None, None),
+    let (soft_time, time, proof_time) = match (movetime, clock_budget) {
+        (Some(fixed), clock) => {
+            let fixed = Duration::from_millis(fixed);
+            (
+                None,
+                Some(clock.map_or(fixed, |(soft, _, _)| fixed.min(soft))),
+                Duration::ZERO,
+            )
+        }
+        (None, Some((soft, hard, exact))) => (Some(soft), Some(hard), exact),
+        (None, None) => (None, None, Duration::ZERO),
     };
     let limited = infinite || nodes.is_some() || time.is_some();
     Ok(Go {
         limits: Limits {
             depth: depth.unwrap_or(if limited { 64 } else { 6 }),
             nodes,
-            time: time.map(Duration::from_millis),
-            soft_time: soft_time.map(Duration::from_millis),
+            time,
+            soft_time,
             root_moves,
         },
         infinite,
+        proof_time,
     })
 }
 
@@ -192,15 +228,25 @@ impl Worker {
                 let action = match job {
                     Job::Exact => run.exact(board),
                     Job::Negamax(go) => 'search: {
-                        if let Some(action) = run.timed_exact(board, rule, &go.limits, start) {
+                        if let Some(action) = run.timed_exact(board, rule, &go, start) {
                             break 'search Some(action);
                         }
-                        let table = table.get_or_insert_with(|| {
-                            TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
-                                run.emit(format_args!(
-                                    "info string could not allocate Hash {hash_mib} MiB"
-                                ));
-                                TranspositionTable::default()
+                        let mut temporary = if table.is_none() {
+                            crate::temporary_hash(
+                                hash_mib,
+                                go.limits.time.map(|time| time.saturating_sub(start.elapsed())),
+                            )
+                        } else {
+                            None
+                        };
+                        let table = temporary.as_mut().unwrap_or_else(|| {
+                            table.get_or_insert_with(|| {
+                                TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
+                                    run.emit(format_args!(
+                                        "info string could not allocate Hash {hash_mib} MiB"
+                                    ));
+                                    TranspositionTable::default()
+                                })
                             })
                         });
                         let mut limits = go.limits;
@@ -278,14 +324,8 @@ impl Control {
         Some(self.report_exact(board, solution, start.elapsed()))
     }
 
-    fn timed_exact(
-        &self,
-        board: Board,
-        rule: Rule,
-        limits: &Limits,
-        start: Instant,
-    ) -> Option<Action> {
-        let deadline = start.checked_add(timed_solver_budget(board, rule, limits)?)?;
+    fn timed_exact(&self, board: Board, rule: Rule, go: &Go, start: Instant) -> Option<Action> {
+        let deadline = start.checked_add(timed_solver_budget(board, rule, go)?)?;
         let solution = if 64 - board.count() == solver::SELECTIVE_MAX_EMPTIES {
             self.emit(format_args!(
                 "info string selective endgame, then exact proof"
@@ -397,8 +437,12 @@ mod tests {
             "movetime",
             "700",
         ];
-        let black = parse(&args, Board::start(), Color::Black).unwrap().limits;
-        let white = parse(&args, Board::start(), Color::White).unwrap().limits;
+        let black = parse(&args, Board::start(), Color::Black, Rule::Othello)
+            .unwrap()
+            .limits;
+        let white = parse(&args, Board::start(), Color::White, Rule::Othello)
+            .unwrap()
+            .limits;
         assert_eq!(black.depth, 4);
         assert_eq!(black.time, Some(Duration::from_millis(700)));
         assert_eq!(white.time, Some(Duration::from_millis(208)));
@@ -410,22 +454,38 @@ mod tests {
             &["movestogo", "0"],
             &["infinite", "depth", "2"],
         ] {
-            assert!(parse(invalid, Board::start(), Color::Black).is_err());
+            assert!(parse(invalid, Board::start(), Color::Black, Rule::Othello).is_err());
         }
     }
 
     #[test]
     fn fischer_clock_sets_soft_and_hard_limits() {
         let start = Board::start();
-        for (clock, soft, hard) in [("8000", 326, 652), ("100", 63, 63), ("0", 0, 0)] {
-            let go = parse(&["btime", clock, "binc", "80"], start, Color::Black).unwrap();
-            assert_eq!(go.limits.soft_time, Some(Duration::from_millis(soft)));
-            assert_eq!(go.limits.time, Some(Duration::from_millis(hard)));
+        for (clock, soft, hard) in [
+            ("8000", 423_095, 846_190),
+            ("100", 18_750, 18_750),
+            ("0", 0, 0),
+        ] {
+            let go = parse(
+                &["btime", clock, "binc", "80"],
+                start,
+                Color::Black,
+                Rule::Othello,
+            )
+            .unwrap();
+            assert_eq!(go.limits.soft_time.unwrap().as_micros(), soft);
+            assert_eq!(go.limits.time.unwrap().as_micros(), hard);
         }
+        let args = ["btime", "8000", "binc", "80"];
+        let reversi = parse(&args, start, Color::Black, Rule::Reversi)
+            .unwrap()
+            .limits;
+        assert_eq!(reversi.soft_time, Some(Duration::from_millis(326)));
+        assert_eq!(reversi.time, Some(Duration::from_millis(652)));
     }
 
     #[test]
-    fn exact_job_takes_precedence_at_the_solver_threshold() {
+    fn a_clocked_search_at_the_solver_threshold_keeps_its_deadline() {
         let at = format!(
             "{}{}",
             "X".repeat((64 - solver::MAX_EMPTIES) as usize),
@@ -434,20 +494,37 @@ mod tests {
         let above = at.replacen('X', "-", 1);
         let at = Board::from_diagram(&at, Color::Black).unwrap();
         let above = Board::from_diagram(&above, Color::Black).unwrap();
-        let args = ["depth", "1", "movetime", "0", "nodes", "0"];
-
         assert!(matches!(
-            plan(&args, at, Color::Black, Rule::Othello),
+            plan(&["depth", "1"], at, Color::Black, Rule::Othello),
             Ok(Job::Exact)
         ));
-        for (board, rule) in [(above, Rule::Othello), (at, Rule::Reversi)] {
+        let args = ["depth", "1", "movetime", "0", "nodes", "0"];
+        for (board, rule) in [
+            (at, Rule::Othello),
+            (above, Rule::Othello),
+            (at, Rule::Reversi),
+        ] {
             let Job::Negamax(go) = plan(&args, board, Color::Black, rule).unwrap() else {
                 panic!("expected negamax");
             };
             assert_eq!(go.limits.depth, 1);
             assert_eq!(go.limits.time, Some(Duration::ZERO));
             assert_eq!(go.limits.nodes, Some(0));
+            assert!(timed_solver_budget(board, rule, &go).is_none());
         }
+        let clock = ["btime", "375", "wtime", "8000"];
+        let Job::Negamax(go) = plan(&clock, at, Color::Black, Rule::Othello).unwrap() else {
+            panic!("clocked endgame must use a deadline");
+        };
+        let proof = timed_solver_budget(at, Rule::Othello, &go).unwrap();
+        assert_eq!(proof, Duration::from_millis(175));
+        assert!(proof < go.limits.time.unwrap());
+
+        let fixed = parse(&["movetime", "40"], at, Color::Black, Rule::Othello).unwrap();
+        assert_eq!(
+            timed_solver_budget(at, Rule::Othello, &fixed),
+            Some(Duration::from_millis(30))
+        );
     }
 
     #[test]
@@ -458,12 +535,13 @@ mod tests {
         )
         .unwrap();
         let clock = ["wtime", "2000", "winc", "80"];
-        let go = parse(&clock, board, Color::White).unwrap();
+        let go = parse(&clock, board, Color::White, Rule::Othello).unwrap();
+        let soft = Duration::from_millis(1625) / 3 + Duration::from_millis(60);
         assert_eq!(
-            timed_solver_budget(board, Rule::Othello, &go.limits),
-            Some(Duration::from_millis(130))
+            timed_solver_budget(board, Rule::Othello, &go),
+            Some(soft / 2)
         );
-        assert!(timed_solver_budget(board, Rule::Reversi, &go.limits).is_none());
+        assert!(timed_solver_budget(board, Rule::Reversi, &go).is_none());
         for limits in [
             &["depth", "18"][..],
             &["nodes", "500"],
@@ -471,8 +549,8 @@ mod tests {
             &["searchmoves", "g7"],
         ] {
             let args = [clock.as_slice(), limits].concat();
-            let go = parse(&args, board, Color::White).unwrap();
-            assert!(timed_solver_budget(board, Rule::Othello, &go.limits).is_none());
+            let go = parse(&args, board, Color::White, Rule::Othello).unwrap();
+            assert!(timed_solver_budget(board, Rule::Othello, &go).is_none());
         }
     }
 
@@ -480,19 +558,17 @@ mod tests {
     fn selective_endgame_has_a_bounded_clock_share() {
         let diagram = format!("{}{}", "X".repeat(44), "-".repeat(20));
         let board = Board::from_diagram(&diagram, Color::Black).unwrap();
+        let soft = Duration::from_millis(1625) / 3 + Duration::from_millis(60);
         for (args, expected) in [
-            (&["btime", "2000", "binc", "80"][..], Some(65)),
-            (&["movetime", "320"], Some(80)),
+            (&["btime", "2000", "binc", "80"][..], Some(soft / 4)),
+            (&["movetime", "320"], Some(Duration::from_millis(80))),
             (&["movetime", "79"], None),
             (&["movetime", "320", "depth", "19"], None),
             (&["movetime", "320", "nodes", "100"], None),
             (&["infinite"], None),
         ] {
-            let go = parse(args, board, Color::Black).unwrap();
-            assert_eq!(
-                timed_solver_budget(board, Rule::Othello, &go.limits),
-                expected.map(Duration::from_millis),
-            );
+            let go = parse(args, board, Color::Black, Rule::Othello).unwrap();
+            assert_eq!(timed_solver_budget(board, Rule::Othello, &go), expected,);
         }
     }
 }

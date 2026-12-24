@@ -6,6 +6,8 @@ use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod last_flip;
+
 pub const MAX_EMPTIES: u32 = 18;
 pub const TIMED_MAX_EMPTIES: u32 = MAX_EMPTIES + 1;
 pub const SELECTIVE_MAX_EMPTIES: u32 = TIMED_MAX_EMPTIES + 1;
@@ -424,12 +426,13 @@ impl<F: FnMut(u64) -> bool> Search<F> {
     #[inline]
     fn last(&mut self, board: Board, square: Square) -> (i8, Action) {
         self.nodes += 1;
-        let score = margin(board);
-        let flips = board.flips(square).count_ones() as i8;
+        let (player, opponent) = board.bitboards();
+        let score = 2 * player.count_ones() as i8 - 63;
+        let flips = last_flip::count(player, square);
         if flips != 0 {
             return (score + 1 + 2 * flips, Action::Play(square));
         }
-        let flips = board.passed().flips(square).count_ones() as i8;
+        let flips = last_flip::count(opponent, square);
         if flips != 0 {
             self.nodes += 1;
             return (score - 1 - 2 * flips, Action::Pass);

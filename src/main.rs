@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::{evaluate, model_score_in_discs};
@@ -8,9 +8,24 @@ use pentimento::search::{DEFAULT_THREADS, MAX_THREADS};
 use pentimento::solver;
 use pentimento::tt::{DEFAULT_HASH_MIB, MAX_HASH_MIB, TranspositionTable, zobrist_key};
 
+mod game_clock;
 mod nboard;
 mod uci_search;
+
 use uci_search::{Worker, action_text};
+
+fn temporary_hash(hash_mib: usize, time_left: Option<Duration>) -> Option<TranspositionTable> {
+    let time_left = time_left?;
+    // Allow time for search after a cold allocation touches the table's pages.
+    let setup = Duration::from_millis(25 + (hash_mib as u64).div_ceil(8));
+    (time_left < setup).then(|| {
+        if time_left >= Duration::from_millis(8) {
+            TranspositionTable::new(1).unwrap_or_default()
+        } else {
+            TranspositionTable::default()
+        }
+    })
+}
 
 const PERFT_USAGE: &str = "info error: expected 'go perft <depth> [mode 1|2] [nocache]'";
 
@@ -368,6 +383,15 @@ fn grouped(number: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_hash_allocation_accounts_for_table_size_and_remaining_time() {
+        let short_budget = Some(Duration::from_millis(50));
+        assert!(temporary_hash(64, short_budget).is_none());
+        assert!(temporary_hash(512, short_budget).is_some());
+        assert!(temporary_hash(512, Some(Duration::from_millis(100))).is_none());
+        assert!(temporary_hash(512, None).is_none());
+    }
 
     #[test]
     fn invalid_position_preserves_the_previous_board() -> io::Result<()> {

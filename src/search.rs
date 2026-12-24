@@ -373,6 +373,33 @@ impl ContinuationHistory {
 struct CutoffHistory {
     rates: [u8; 64],
     preferred: u64,
+    replies: [CutoffReply; 64],
+}
+
+#[derive(Clone, Copy)]
+struct CutoffReply {
+    square: u8,
+    confidence: u8,
+}
+
+impl CutoffReply {
+    fn record(&mut self, square: Square, cutoff: bool) {
+        let index = square.index() as u8;
+        if self.square == index {
+            self.confidence = if cutoff {
+                (self.confidence + 1).min(3)
+            } else {
+                self.confidence.saturating_sub(1)
+            };
+        } else if cutoff {
+            if self.confidence <= 1 {
+                self.square = index;
+                self.confidence = 1;
+            } else {
+                self.confidence -= 1;
+            }
+        }
+    }
 }
 
 impl CutoffHistory {
@@ -380,7 +407,23 @@ impl CutoffHistory {
         Self {
             rates: [112; 64],
             preferred: 0,
+            replies: [CutoffReply {
+                square: 0,
+                confidence: 0,
+            }; 64],
         }
+    }
+
+    #[inline]
+    fn first(&self, ordinary: u64, previous: Option<usize>) -> u64 {
+        if let Some(previous) = previous {
+            let reply = self.replies[previous];
+            let bit = 1 << reply.square;
+            if reply.confidence >= 2 && bit & ordinary != 0 {
+                return bit;
+            }
+        }
+        (ordinary & self.preferred).isolate_lowest_one()
     }
 
     #[inline]
@@ -696,8 +739,8 @@ impl<'a, T: SearchTable> Search<'a, T> {
         let side = usize::from(position.side == Color::White);
         let corners = moves & CORNERS;
         let ordinary = moves ^ corners;
-        let preferred = ordinary & self.cutoff_history[side].preferred;
-        let first = preferred.isolate_lowest_one();
+        let previous = position.previous_square.map(usize::from);
+        let first = self.cutoff_history[side].first(ordinary, previous);
         let mut score = -INF;
         for square in squares(corners)
             .chain(squares(first))
@@ -706,7 +749,13 @@ impl<'a, T: SearchTable> Search<'a, T> {
             let child = position.board.play(square);
             let value = -self.horizon(child, position.quiescence, ply + 1, -beta, 1 - beta)?;
             let cutoff = value >= beta;
-            self.cutoff_history[side].record(square, cutoff);
+            let history = &mut self.cutoff_history[side];
+            history.record(square, cutoff);
+            if let Some(previous) = previous
+                && square.bit() & ordinary != 0
+            {
+                history.replies[previous].record(square, cutoff);
+            }
             if cutoff {
                 return Some(value);
             }
@@ -1356,6 +1405,56 @@ mod tests {
             assert!(search.cutoff_history[1].rates[square.index()] < rates[square.index()]);
         }
         assert_eq!(search.cutoff_history[0].rates, CutoffHistory::new().rates);
+    }
+
+    #[test]
+    fn depth_one_uses_a_legal_contextual_reply_after_repeated_cutoffs() {
+        let board = Board::start();
+        let moves = board.moves();
+        let global = squares(moves).next().unwrap();
+        let reply = squares(moves).last().unwrap();
+        let previous = Square::parse("e4").unwrap().index();
+        let mut position = Position::new(board, Color::Black, Rule::Othello);
+        position.previous_square = Some(previous as u8);
+        let mut table = TranspositionTable::default();
+        let stop = AtomicBool::new(false);
+        let limits = Limits {
+            depth: 1,
+            nodes: None,
+            time: None,
+            soft_time: None,
+            root_moves: None,
+        };
+        let mut search = Search::new(Rule::Othello, limits, &stop, &mut table);
+        let history = &mut search.cutoff_history[0];
+        for _ in 0..2 {
+            history.record(global, true);
+        }
+        history.replies[previous].record(reply, true);
+        assert_eq!(history.first(moves, Some(previous)), global.bit());
+        history.replies[previous].record(reply, true);
+        assert_eq!(
+            history.first(moves ^ reply.bit(), Some(previous)),
+            global.bit()
+        );
+        assert_eq!(
+            history.first(moves, position.passed().previous_square.map(usize::from)),
+            global.bit()
+        );
+        let global_rate = history.rates[global.index()];
+
+        let beta = reference(board, 1);
+        assert_eq!(search.negamax(position, 1, 0, beta - 1, beta), Some(beta));
+        let history = &search.cutoff_history[0];
+        assert_eq!(search.nodes, 2);
+        assert_eq!(history.replies[previous].confidence, 3);
+        assert_ne!(history.rates[reply.index()], CutoffHistory::new().rates[0]);
+        assert_eq!(history.rates[global.index()], global_rate);
+
+        for _ in 0..2 {
+            assert_eq!(search.negamax(position, 1, 0, beta, beta + 1), Some(beta));
+        }
+        assert_eq!(search.cutoff_history[0].replies[previous].confidence, 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use pentimento::solver::MAX_EMPTIES;
+use pentimento::solver::CLOCK_EXACT_EMPTIES;
 
 const MOVE_OVERHEAD: Duration = Duration::from_millis(25);
 // Leave time for the first expensive proof and the remaining endgame moves.
@@ -14,7 +14,7 @@ pub(super) struct Budget {
 
 pub(super) fn allocate(empties: u32, remaining: Duration, increment: Duration) -> Budget {
     let available = remaining.saturating_sub(MOVE_OVERHEAD);
-    let search_moves = empties.saturating_sub(MAX_EMPTIES).div_ceil(2);
+    let search_moves = empties.saturating_sub(CLOCK_EXACT_EMPTIES).div_ceil(2);
     let (spendable, moves) = if search_moves > 0 {
         let reserve = ENDGAME_RESERVE.min(available - available / 4);
         (available - reserve, search_moves.max(3))
@@ -38,7 +38,7 @@ pub(super) fn allocate(empties: u32, remaining: Duration, increment: Duration) -
     }
 
     // Each later proof starts at least two placements closer to the end in ordinary play.
-    let rounds = (MAX_EMPTIES - empties) / 2;
+    let rounds = (CLOCK_EXACT_EMPTIES - empties) / 2;
     let exact = ((available / 2).min(ENDGAME_RESERVE) / 4u32.pow(rounds)).max(hard / 2);
     Budget {
         soft: soft.max(exact + exact / 6),

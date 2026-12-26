@@ -41,7 +41,7 @@ fn timed_solver_budget(board: Board, rule: Rule, go: &Go) -> Option<Duration> {
     }
     let hard = limits.time?;
     let proof_limit = hard - hard / 4;
-    if empties <= solver::MAX_EMPTIES {
+    if empties <= solver::CLOCK_EXACT_EMPTIES {
         let budget = if go.proof_time.is_zero() {
             proof_limit
         } else {
@@ -488,8 +488,8 @@ mod tests {
     fn a_clocked_search_at_the_solver_threshold_keeps_its_deadline() {
         let at = format!(
             "{}{}",
-            "X".repeat((64 - solver::MAX_EMPTIES) as usize),
-            "-".repeat(solver::MAX_EMPTIES as usize)
+            "X".repeat((64 - solver::CLOCK_EXACT_EMPTIES) as usize),
+            "-".repeat(solver::CLOCK_EXACT_EMPTIES as usize)
         );
         let above = at.replacen('X', "-", 1);
         let at = Board::from_diagram(&at, Color::Black).unwrap();
@@ -525,6 +525,31 @@ mod tests {
             timed_solver_budget(at, Rule::Othello, &fixed),
             Some(Duration::from_millis(30))
         );
+    }
+
+    #[test]
+    fn analysis_solver_reaches_24_empties_without_extending_clocked_proofs() {
+        for empties in 21..=25 {
+            let diagram = format!("{}{}", "X".repeat(64 - empties), "-".repeat(empties));
+            let board = Board::from_diagram(&diagram, Color::Black).unwrap();
+            assert_eq!(
+                matches!(
+                    plan(&["depth", "1"], board, Color::Black, Rule::Othello),
+                    Ok(Job::Exact)
+                ),
+                empties <= 24
+            );
+            let Job::Negamax(go) = plan(
+                &["btime", "1500", "binc", "80"],
+                board,
+                Color::Black,
+                Rule::Othello,
+            )
+            .unwrap() else {
+                panic!("clocked search must keep a deadline");
+            };
+            assert!(timed_solver_budget(board, Rule::Othello, &go).is_none());
+        }
     }
 
     #[test]

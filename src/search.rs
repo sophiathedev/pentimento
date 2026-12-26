@@ -8,6 +8,7 @@ use crate::eval::{
     neighbors,
 };
 use crate::perft::Rule;
+use crate::solver::{Endgame, HANDOFF_EMPTIES};
 use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, SearchTable, TranspositionTable};
 
 #[path = "ybwc.rs"]
@@ -50,6 +51,14 @@ const DEEP_TT_MARGIN: i32 = 16;
 const DEEP_TT_ODD_MARGIN: i32 = 32;
 const TT_PREFETCH_MIN_DEPTH: u8 = 6;
 pub const TERMINAL_UNIT: i32 = 1_000;
+
+fn endgame_window(alpha: i32, beta: i32) -> [i8; 2] {
+    // Exact scores are multiples of TERMINAL_UNIT, including draws at zero.
+    [
+        alpha.div_euclid(TERMINAL_UNIT).clamp(-65, 64) as i8,
+        (-(-beta).div_euclid(TERMINAL_UNIT)).clamp(-64, 65) as i8,
+    ]
+}
 
 /// Decode the whole-disc score for protocols and training labels.
 pub fn score_in_discs(score: i32) -> i32 {
@@ -331,6 +340,7 @@ struct Search<'a, T = TranspositionTable> {
     partial_root: Option<(i32, Action)>,
     continuation: ContinuationHistory,
     cutoff_history: [CutoffHistory; 2],
+    endgame: Endgame,
     table: &'a mut T,
     pv: Vec<Vec<Action>>,
 }
@@ -451,6 +461,7 @@ impl<'a, T: SearchTable> Search<'a, T> {
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
+            endgame: Endgame::new(table.known_endgame()),
             table,
             pv: vec![Vec::new(); MAX_PLY],
         }
@@ -484,6 +495,64 @@ impl<'a, T: SearchTable> Search<'a, T> {
         }
         self.nodes += 1;
         Some(())
+    }
+
+    fn endgame_budget(&self) -> u64 {
+        let local = self
+            .limits
+            .nodes
+            .map_or(u64::MAX, |limit| limit - self.nodes);
+        local.min(
+            self.node_budget
+                .map_or(u64::MAX, |budget| budget.load(Ordering::Relaxed)),
+        )
+    }
+
+    fn account_endgame(&mut self, delta: u64) -> bool {
+        let mut spend = self.endgame_budget().min(delta);
+        if let Some(budget) = self.node_budget
+            && spend != 0
+        {
+            let before = budget
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    Some(left.saturating_sub(spend))
+                })
+                .unwrap();
+            spend = spend.min(before);
+        }
+        self.nodes += spend;
+        spend == delta
+            && !self.stop.load(Ordering::Relaxed)
+            && !self
+                .split_stop
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+            && !self.expired()
+    }
+
+    fn solve_endgame(&mut self, board: Board, moves: u64, window: [i8; 2]) -> Option<(i8, Action)> {
+        let mut endgame = std::mem::take(&mut self.endgame);
+        let (mut checked, mut next_check) = (0, 0);
+        let result = endgame.search(board, moves, window, |nodes, finished| {
+            if !finished && nodes < next_check {
+                return true;
+            }
+            let alive = self.account_endgame(nodes - checked);
+            checked = nodes;
+            let budget = self.endgame_budget();
+            next_check = nodes + budget.min(128);
+            alive && (finished || budget > 0)
+        });
+        self.endgame = endgame;
+        result
+    }
+
+    fn proven_score(&mut self, result: (i8, Action), ply: usize, [alpha, beta]: [i32; 2]) -> i32 {
+        let (margin, action) = result;
+        let score = i32::from(margin) * TERMINAL_UNIT;
+        if alpha < score && score < beta && action != Action::GameOver {
+            self.pv[ply].push(action);
+        }
+        score
     }
 
     fn iteration(
@@ -679,6 +748,12 @@ impl<'a, T: SearchTable> Search<'a, T> {
         if pv_node {
             self.pv[ply].clear();
         }
+        if quiescence
+            && self.endgame.has_proofs()
+            && let Some(proof) = self.endgame.probe(board, endgame_window(alpha, beta))
+        {
+            return Some(self.proven_score(proof, ply, [alpha, beta]));
+        }
         let (moves, opponent_moves) = board.moves_both();
         if moves == 0 {
             if self.rule == Rule::Othello && opponent_moves != 0 {
@@ -778,6 +853,13 @@ impl<'a, T: SearchTable> Search<'a, T> {
         if pv_node {
             self.pv[ply].clear();
         }
+        let board = position.board;
+        if position.quiescence
+            && self.endgame.has_proofs()
+            && let Some(proof) = self.endgame.probe(board, endgame_window(alpha, beta))
+        {
+            return Some(self.proven_score(proof, ply, [alpha, beta]));
+        }
         // Positions below the TT depth cannot reach a keyed node again.
         let entry = if depth >= 2 {
             self.table.get(position)
@@ -804,7 +886,6 @@ impl<'a, T: SearchTable> Search<'a, T> {
             }
         }
 
-        let board = position.board;
         let moves = position.moves();
         if moves == 0 {
             let passed = board.passed();
@@ -823,6 +904,11 @@ impl<'a, T: SearchTable> Search<'a, T> {
                 return self.depth_one_null_window(position, moves, ply, beta);
             }
             return self.search_horizon_moves(board, moves, position.quiescence, ply, alpha, beta);
+        }
+        let empties = 64 - board.count();
+        if position.quiescence && empties <= HANDOFF_EMPTIES && u32::from(depth) >= empties {
+            let proof = self.solve_endgame(board, moves, endgame_window(alpha, beta))?;
+            return Some(self.proven_score(proof, ply, [alpha, beta]));
         }
         if !pv_node
             && position.quiescence
@@ -911,7 +997,6 @@ impl<'a, T: SearchTable> Search<'a, T> {
         let mut score = -INF;
         let mut skipped_reduced_move = false;
         let mut best = squares(moves).next().unwrap();
-        let empties = 64 - board.count();
         let singular = if pv_node
             && position.quiescence
             && (1..=SINGULAR_MAX_PLY).contains(&ply)
@@ -1383,6 +1468,7 @@ mod tests {
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
+            endgame: Endgame::default(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1666,6 +1752,7 @@ mod tests {
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
+            endgame: Endgame::default(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1735,6 +1822,7 @@ mod tests {
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
+            endgame: Endgame::default(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -1823,6 +1911,7 @@ mod tests {
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
+                endgame: Endgame::default(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -1882,6 +1971,7 @@ mod tests {
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
+            endgame: Endgame::default(),
             table: &mut table,
             pv: vec![Vec::new(); MAX_PLY],
         };
@@ -2133,11 +2223,7 @@ mod tests {
 
     #[test]
     fn search_to_terminal_matches_the_exact_solver() {
-        let diagram = concat!(
-            "XXXXXXXX", "XXOXXXXX", "XOOOXXOX", "XXOXXOOX", "XXOXXOOX", "XOXOOOO-", "OX--OOO-",
-            "----OOOO",
-        );
-        let board = Board::from_diagram(diagram, Color::Black).unwrap();
+        let board = endgame_fixture();
         let depth = (64 - board.count()) as u8;
         let solution = crate::solver::solve(board).unwrap();
         let mut completed = None;
@@ -2164,6 +2250,150 @@ mod tests {
         assert_eq!(
             -crate::solver::solve(board.play(square)).unwrap().margin,
             solution.margin
+        );
+    }
+
+    fn endgame_fixture() -> Board {
+        Board::from_diagram(
+            concat!(
+                "XXXXXXXX", "XXOXXXXX", "XOOOXXOX", "XXOXXOOX", "XXOXXOOX", "XOXOOOO-", "OX--OOO-",
+                "----OOOO",
+            ),
+            Color::Black,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn endgame_window_preserves_cutoffs_between_disc_scores() {
+        for [alpha, beta] in [
+            [-INF, INF],
+            [-1010, -1001],
+            [-1001, -1000],
+            [-3, -2],
+            [-1, 0],
+            [0, 1],
+            [2, 3],
+            [999, 1000],
+            [1000, 1001],
+            [-INF, -64_000],
+            [64_000, INF],
+        ] {
+            let [lower, upper] = endgame_window(alpha, beta);
+            assert!(lower < upper);
+            for margin in -64..=64 {
+                let encoded = i32::from(margin) * TERMINAL_UNIT;
+                assert_eq!(margin <= lower, encoded <= alpha);
+                assert_eq!(margin >= upper, encoded >= beta);
+            }
+        }
+    }
+
+    #[test]
+    fn endgame_handoff_reuses_a_completed_proof_at_the_horizon() {
+        let board = endgame_fixture();
+        let empties = (64 - board.count()) as u8;
+        assert!((7..=HANDOFF_EMPTIES as u8).contains(&empties));
+        assert!(board.has_moves());
+        let best = crate::solver::solve(board).unwrap();
+        let expected = i32::from(best.margin) * TERMINAL_UNIT;
+        let stop = AtomicBool::new(false);
+        let mut table = TranspositionTable::default();
+        let mut search = Search::new(
+            Rule::Othello,
+            Limits {
+                depth: empties,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            &stop,
+            &mut table,
+        );
+        let position = Position::new(board, Color::Black, Rule::Othello);
+        assert_eq!(
+            search.negamax(position, empties, 0, -INF, INF),
+            Some(expected)
+        );
+        assert!(search.endgame.has_proofs());
+        let before = search.nodes;
+        assert_eq!(search.negamax(position, 0, 0, -INF, INF), Some(expected));
+        assert_eq!(search.nodes, before + 1);
+        let Action::Play(square) = search.pv[0][0] else {
+            panic!("expected a placement");
+        };
+        assert_eq!(
+            -crate::solver::solve(board.play(square)).unwrap().margin,
+            best.margin
+        );
+    }
+
+    #[test]
+    fn endgame_handoff_stops_at_a_shared_node_budget() {
+        let board = endgame_fixture();
+        let stop = AtomicBool::new(false);
+        let remaining = AtomicU64::new(2);
+        let mut table = TranspositionTable::default();
+        let shared = table.share();
+        let mut handle = &shared;
+        let depth = (64 - board.count()) as u8;
+        let mut search = Search::new(
+            Rule::Othello,
+            Limits {
+                depth,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            &stop,
+            &mut handle,
+        );
+        search.node_budget = Some(&remaining);
+        assert_eq!(
+            search.negamax(
+                Position::new(board, Color::Black, Rule::Othello),
+                depth,
+                0,
+                -INF,
+                INF
+            ),
+            None
+        );
+        assert_eq!(search.nodes, 2);
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
+        assert!(search.pv[0].is_empty());
+    }
+
+    #[test]
+    fn cached_24_empty_proof_is_available_before_heuristic_evaluation() {
+        let diagram = format!("XO{}{}", "-".repeat(24), "X".repeat(38));
+        let board = Board::from_diagram(&diagram, Color::White).unwrap();
+        let proof = crate::solver::solve(board).unwrap();
+        assert_eq!((proof.margin, proof.action), (-41, Action::Pass));
+        let mut table = TranspositionTable::default();
+        table.remember_endgame(board, proof);
+        let stop = AtomicBool::new(false);
+        let mut search = Search::new(
+            Rule::Othello,
+            Limits {
+                depth: 1,
+                nodes: None,
+                time: None,
+                soft_time: None,
+                root_moves: None,
+            },
+            &stop,
+            &mut table,
+        );
+        let position = Position::new(board, Color::White, Rule::Othello);
+        assert_eq!(search.negamax(position, 0, 0, -INF, INF), Some(-41_000));
+        assert_eq!(search.nodes, 1);
+        assert_eq!(search.pv[0], [Action::Pass]);
+        assert_ne!(
+            search.negamax(position.without_quiescence(), 0, 0, -INF, INF),
+            Some(-41_000)
         );
     }
 
@@ -2204,6 +2434,7 @@ mod tests {
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
+                endgame: Endgame::default(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };
@@ -2287,6 +2518,7 @@ mod tests {
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
+                endgame: Endgame::default(),
                 table: &mut table,
                 pv: vec![Vec::new(); MAX_PLY],
             };

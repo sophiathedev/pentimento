@@ -276,6 +276,9 @@ pub(crate) trait SearchTable {
     const SHARED: bool = false;
     fn get(&self, position: Position) -> Option<Entry>;
     fn store(&mut self, position: Position, depth: u8, score: i32, best: Square, bound: Bound);
+    fn known_endgame(&self) -> Option<(Board, crate::solver::Solution)> {
+        None
+    }
     fn prefetch(&self, _position: Position) {}
 }
 
@@ -345,9 +348,30 @@ pub struct TranspositionTable {
     buckets: Buckets,
     occupied: usize,
     generation: u8,
+    known_endgame: Option<(Board, crate::solver::Solution)>,
 }
 
 impl TranspositionTable {
+    pub fn has_hash(&self) -> bool {
+        !self.buckets.is_empty()
+    }
+
+    pub fn ensure_hash(&mut self, mib: usize) -> Result<(), TryReserveError> {
+        if !self.has_hash() {
+            self.buckets = Self::new(mib)?.buckets;
+        }
+        Ok(())
+    }
+
+    /// Remember a completed root proof for searches that revisit this board.
+    pub fn remember_endgame(&mut self, board: Board, solution: crate::solver::Solution) {
+        self.known_endgame = Some((board, solution));
+    }
+
+    pub fn known_endgame(&self) -> Option<(Board, crate::solver::Solution)> {
+        self.known_endgame
+    }
+
     pub fn new(mib: usize) -> Result<Self, TryReserveError> {
         let count = mib.saturating_mul(1024 * 1024) / size_of::<Bucket>();
         #[cfg(any(target_os = "linux", windows))]
@@ -383,6 +407,7 @@ impl TranspositionTable {
             shard_shift: shard_len.trailing_zeros(),
             shard_mask: shard_len - 1,
             generation: self.generation,
+            known_endgame: self.known_endgame,
             occupied: &mut self.occupied,
             shards: self
                 .buckets
@@ -443,6 +468,10 @@ impl SearchTable for TranspositionTable {
         self.store(position, depth, score, best, bound);
     }
 
+    fn known_endgame(&self) -> Option<(Board, crate::solver::Solution)> {
+        self.known_endgame()
+    }
+
     #[inline(always)]
     fn prefetch(&self, position: Position) {
         prefetch_bucket(self.buckets.as_ptr(), self.buckets.len(), position.key);
@@ -460,6 +489,7 @@ pub(crate) struct SharedTable<'a> {
     shard_shift: u32,
     shard_mask: usize,
     generation: u8,
+    known_endgame: Option<(Board, crate::solver::Solution)>,
     occupied: &'a mut usize,
 }
 
@@ -472,6 +502,10 @@ impl SharedTable<'_> {
 
 impl SearchTable for &SharedTable<'_> {
     const SHARED: bool = true;
+
+    fn known_endgame(&self) -> Option<(Board, crate::solver::Solution)> {
+        self.known_endgame
+    }
 
     fn get(&self, position: Position) -> Option<Entry> {
         let (shard, offset) = self.index(position);

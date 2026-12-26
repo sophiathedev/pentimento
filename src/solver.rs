@@ -12,6 +12,7 @@ pub const MAX_EMPTIES: u32 = 24;
 pub const CLOCK_EXACT_EMPTIES: u32 = 18;
 pub const TIMED_MAX_EMPTIES: u32 = CLOCK_EXACT_EMPTIES + 1;
 pub const SELECTIVE_MAX_EMPTIES: u32 = TIMED_MAX_EMPTIES + 1;
+pub(crate) const HANDOFF_EMPTIES: u32 = 12;
 const INF: i8 = 65;
 const TABLE_BITS: u32 = 17;
 const ANALYSIS_TABLE_BITS: u32 = 19;
@@ -133,6 +134,74 @@ fn solve_with<const CHILD_CAPACITY: usize>(
         margin,
         nodes: search.nodes,
     })
+}
+
+#[derive(Default)]
+pub(crate) struct Endgame {
+    table: Vec<Option<Entry>>,
+    known: Option<(Board, Solution)>,
+}
+
+impl Endgame {
+    pub(crate) fn new(known: Option<(Board, Solution)>) -> Self {
+        Self {
+            known,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn has_proofs(&self) -> bool {
+        self.known.is_some() || !self.table.is_empty()
+    }
+
+    pub(crate) fn probe(&self, board: Board, [alpha, beta]: [i8; 2]) -> Option<(i8, Action)> {
+        if let Some((position, proof)) = self.known
+            && position == board
+        {
+            return Some((proof.margin, proof.action));
+        }
+        let mask = self.table.len().checked_sub(1)?;
+        let hit = self.table[table_slot(board, TABLE_BITS) & mask]?;
+        if hit.board != board {
+            return None;
+        }
+        let score = if hit.lower == hit.upper || hit.lower >= beta {
+            hit.lower
+        } else if hit.upper <= alpha {
+            hit.upper
+        } else {
+            return None;
+        };
+        Some((score, Action::Play(hit.best())))
+    }
+
+    pub(crate) fn search(
+        &mut self,
+        board: Board,
+        moves: u64,
+        [alpha, beta]: [i8; 2],
+        mut account: impl FnMut(u64, bool) -> bool,
+    ) -> Option<(i8, Action)> {
+        let empties = empty_squares(board);
+        debug_assert!(empties.count_ones() <= HANDOFF_EMPTIES);
+        if !account(0, false) {
+            return None;
+        }
+        let alive = |nodes| account(nodes, false);
+        let mut search = if self.table.is_empty() {
+            Search::<_, { HANDOFF_EMPTIES as usize }>::new(HANDOFF_EMPTIES, alive)
+        } else {
+            Search {
+                table: std::mem::take(&mut self.table),
+                nodes: 0,
+                alive,
+            }
+        };
+        let result = search.negamax::<false>(board, Some(moves), empties, alpha, beta);
+        let Search { nodes, table, .. } = search;
+        self.table = table;
+        if account(nodes, true) { result } else { None }
+    }
 }
 
 #[derive(Clone, Copy)]

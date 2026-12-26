@@ -226,29 +226,19 @@ impl Worker {
             .name("search".into())
             .spawn(move || {
                 let action = match job {
-                    Job::Exact => run.exact(board),
+                    Job::Exact => run.exact(board, &mut table),
                     Job::Negamax(go) => 'search: {
-                        if let Some(action) = run.timed_exact(board, rule, &go, start) {
+                        if let Some(action) = run.timed_exact(board, rule, &go, start, &mut table) {
                             break 'search Some(action);
                         }
-                        let mut temporary = if table.is_none() {
-                            crate::temporary_hash(
-                                hash_mib,
-                                go.limits.time.map(|time| time.saturating_sub(start.elapsed())),
-                            )
-                        } else {
-                            None
-                        };
-                        let table = temporary.as_mut().unwrap_or_else(|| {
-                            table.get_or_insert_with(|| {
-                                TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
-                                    run.emit(format_args!(
-                                        "info string could not allocate Hash {hash_mib} MiB"
-                                    ));
-                                    TranspositionTable::default()
-                                })
-                            })
-                        });
+                        let mut temporary = None;
+                        let table = crate::hash_for_search(
+                            &mut table,
+                            &mut temporary,
+                            hash_mib,
+                            go.limits.time.map(|time| time.saturating_sub(start.elapsed())),
+                            || run.emit(format_args!("info string could not allocate Hash {hash_mib} MiB")),
+                        );
                         let mut limits = go.limits;
                         let setup_time = start.elapsed();
                         limits.time = limits.time.map(|time| time.saturating_sub(setup_time));
@@ -318,13 +308,33 @@ impl Worker {
 }
 
 impl Control {
-    fn exact(&self, board: Board) -> Option<Action> {
+    fn exact(&self, board: Board, table: &mut Option<TranspositionTable>) -> Option<Action> {
         let start = Instant::now();
         let solution = solver::solve(board)?;
+        table
+            .get_or_insert_with(TranspositionTable::default)
+            .remember_endgame(board, solution);
         Some(self.report_exact(board, solution, start.elapsed()))
     }
 
-    fn timed_exact(&self, board: Board, rule: Rule, go: &Go, start: Instant) -> Option<Action> {
+    fn timed_exact(
+        &self,
+        board: Board,
+        rule: Rule,
+        go: &Go,
+        start: Instant,
+        table: &mut Option<TranspositionTable>,
+    ) -> Option<Action> {
+        if rule == Rule::Othello
+            && go.limits.nodes.is_none()
+            && go.limits.root_moves.is_none()
+            && let Some((position, mut proof)) =
+                table.as_ref().and_then(TranspositionTable::known_endgame)
+            && position == board
+        {
+            proof.nodes = 0;
+            return Some(self.report_exact(board, proof, start.elapsed()));
+        }
         let deadline = start.checked_add(timed_solver_budget(board, rule, go)?)?;
         let solution = if 64 - board.count() == solver::SELECTIVE_MAX_EMPTIES {
             self.emit(format_args!(
@@ -334,6 +344,9 @@ impl Control {
         } else {
             solver::solve_until(board, deadline, &self.stop)?
         };
+        table
+            .get_or_insert_with(TranspositionTable::default)
+            .remember_endgame(board, solution);
         Some(self.report_exact(board, solution, start.elapsed()))
     }
 

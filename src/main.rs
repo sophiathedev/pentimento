@@ -27,6 +27,28 @@ fn temporary_hash(hash_mib: usize, time_left: Option<Duration>) -> Option<Transp
     })
 }
 
+fn hash_for_search<'a>(
+    table: &'a mut Option<TranspositionTable>,
+    temporary: &'a mut Option<TranspositionTable>,
+    hash_mib: usize,
+    time_left: Option<Duration>,
+    allocation_failed: impl FnOnce(),
+) -> &'a mut TranspositionTable {
+    let table = table.get_or_insert_with(TranspositionTable::default);
+    if !table.has_hash()
+        && let Some(mut smaller) = temporary_hash(hash_mib, time_left)
+    {
+        if let Some((board, proof)) = table.known_endgame() {
+            smaller.remember_endgame(board, proof);
+        }
+        return temporary.insert(smaller);
+    }
+    if table.ensure_hash(hash_mib).is_err() {
+        allocation_failed();
+    }
+    table
+}
+
 const PERFT_USAGE: &str = "info error: expected 'go perft <depth> [mode 1|2] [nocache]'";
 
 struct Uci {
@@ -212,7 +234,7 @@ impl Uci {
         writeln!(out)
     }
 
-    fn solve(&self, out: &mut impl Write) -> io::Result<()> {
+    fn solve(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.rule != Rule::Othello {
             return writeln!(out, "info error: 'go solve' requires Rule=Othello");
         }
@@ -225,6 +247,9 @@ impl Uci {
             );
         };
         let elapsed = start.elapsed().as_secs_f64();
+        self.table
+            .get_or_insert_with(TranspositionTable::default)
+            .remember_endgame(self.board, solution);
         let depth = 64 - self.board.count();
         writeln!(
             out,

@@ -203,12 +203,26 @@ fn think(
     let hard = budget.as_ref().map(|budget| budget.hard);
     let depth = depth.unwrap_or(if hard.is_some() { 64 } else { DEFAULT_DEPTH });
     let board = game.board;
-    if let Some(exact) = budget.as_ref().map(|budget| budget.exact)
-        && exact >= Duration::from_millis(10)
-        && let Some(deadline) = start.checked_add(exact)
-        && let Some(solution) = solver::solve_until(board, deadline, stop)
-    {
+    let cached = table
+        .as_ref()
+        .and_then(TranspositionTable::known_endgame)
+        .filter(|(position, _)| !hint && *position == board)
+        .map(|(_, mut proof)| {
+            proof.nodes = 0;
+            proof
+        });
+    let exact = cached.or_else(|| {
+        let exact = budget.as_ref()?.exact;
+        if exact < Duration::from_millis(10) {
+            return None;
+        }
+        solver::solve_until(board, start.checked_add(exact)?, stop)
+    });
+    if let Some(solution) = exact {
         let seconds = start.elapsed().as_secs_f64();
+        table
+            .get_or_insert_with(TranspositionTable::default)
+            .remember_endgame(board, solution);
         let score = solution.margin;
         let action = action_text(solution.action);
         let depth = 64 - board.count();
@@ -223,24 +237,18 @@ fn think(
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let mut temporary = if table.is_none() {
-        crate::temporary_hash(
-            hash_mib,
-            hard.map(|budget| budget.saturating_sub(start.elapsed())),
-        )
-    } else {
-        None
-    };
-    let table = temporary.as_mut().unwrap_or_else(|| {
-        table.get_or_insert_with(|| {
-            TranspositionTable::new(hash_mib).unwrap_or_else(|_| {
-                emit(format_args!(
-                    "status could not allocate Hash {hash_mib} MiB"
-                ));
-                TranspositionTable::default()
-            })
-        })
-    });
+    let mut temporary = None;
+    let table = crate::hash_for_search(
+        table,
+        &mut temporary,
+        hash_mib,
+        hard.map(|budget| budget.saturating_sub(start.elapsed())),
+        || {
+            emit(format_args!(
+                "status could not allocate Hash {hash_mib} MiB"
+            ))
+        },
+    );
     let elapsed = start.elapsed();
     let mut score = None;
     let action = search::search_with_threads(

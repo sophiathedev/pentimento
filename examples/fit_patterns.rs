@@ -1,5 +1,9 @@
 //! Fit static pattern residuals from self-play or per-move XOT search labels.
 //! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5 | --inner-line | --third-line] GAMES SEED THREADS OUTPUT [XOT DEPTH]
+//! cargo run --release --example fit_patterns -- --joint GAMES SEED THREADS OUTPUT_DIR XOT DEPTH
+
+#[path = "fit_patterns/joint.rs"]
+mod joint;
 
 use pentimento::board::{Board, Color, Square, squares};
 use pentimento::eval::patterns::{
@@ -267,19 +271,24 @@ fn play_game(seed: u64, game: usize, family: Family, map: &[i32]) -> Vec<Sample>
     }
 }
 
-fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box<dyn Error>> {
+struct XotGame {
+    opening: String,
+    positions: Vec<Board>,
+}
+
+fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<XotGame>, Box<dyn Error>> {
     let mut openings = Vec::new();
     let mut seen = HashSet::new();
     for line in std::fs::read_to_string(path)?
         .lines()
         .filter(|line| !line.trim().is_empty())
     {
-        let line = line.trim().as_bytes();
+        let line = line.trim();
         if line.len() != 16 {
             return Err("expected compact eight-move XOT openings".into());
         }
         let mut board = Board::start();
-        for token in line.as_chunks::<2>().0 {
+        for token in line.as_bytes().as_chunks::<2>().0 {
             let square = Square::parse(std::str::from_utf8(token)?).ok_or("invalid XOT square")?;
             if board.moves() & square.bit() == 0 {
                 return Err("illegal XOT move".into());
@@ -287,7 +296,7 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box
             board = board.play(square);
         }
         if seen.insert(board.canonical()) {
-            openings.push(board);
+            openings.push((line.to_owned(), board));
         }
     }
     if games > openings.len() {
@@ -305,7 +314,7 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box
     Ok(openings
         .into_iter()
         .take(games)
-        .map(|mut board| {
+        .map(|(opening, mut board)| {
             let targets = [
                 8,
                 9 + (rng.next() % 4) as u32,
@@ -332,9 +341,34 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<Vec<Board>>, Box
                     break;
                 };
             }
-            positions
+            XotGame { opening, positions }
         })
         .collect())
+}
+
+fn label_move(child: Board, depth: u8, table: &mut TranspositionTable) -> i16 {
+    let empties = 64 - child.count();
+    if empties <= TEACHER_EXACT_EMPTIES {
+        return i16::from(solver::solve(child).unwrap().margin) * DISC_UNIT;
+    }
+    let stop = AtomicBool::new(false);
+    let mut score = 0;
+    search_with_table(
+        child,
+        Color::White,
+        Rule::Othello,
+        Limits {
+            depth,
+            nodes: None,
+            time: None,
+            soft_time: None,
+            root_moves: None,
+        },
+        &stop,
+        table,
+        |iteration| score = iteration.score,
+    );
+    score_in_discs(score) as i16 * DISC_UNIT
 }
 
 fn label_moves(
@@ -344,34 +378,10 @@ fn label_moves(
     map: &[i32],
     table: &mut TranspositionTable,
 ) -> Vec<Sample> {
-    let stop = AtomicBool::new(false);
     squares(board.moves())
         .map(|square| {
             let child = board.play(square);
-            let empties = 64 - child.count();
-            let target = if let Some(solution) =
-                (empties <= TEACHER_EXACT_EMPTIES).then(|| solver::solve(child).unwrap())
-            {
-                i16::from(solution.margin) * DISC_UNIT
-            } else {
-                let mut score = 0;
-                search_with_table(
-                    child,
-                    Color::White,
-                    Rule::Othello,
-                    Limits {
-                        depth,
-                        nodes: None,
-                        time: None,
-                        soft_time: None,
-                        root_moves: None,
-                    },
-                    &stop,
-                    table,
-                    |iteration| score = iteration.score,
-                );
-                score_in_discs(score) as i16 * DISC_UNIT
-            };
+            let target = label_move(child, depth, table);
             sample(child, child.moves(), target, family, map)
         })
         .collect()
@@ -466,6 +476,9 @@ fn ranking(groups: &[&[Sample]], weights: &[i8]) -> (usize, i64) {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--joint") {
+        return joint::run(&args[1..]);
+    }
     let (family, args) = match args.first().map(String::as_str) {
         Some("--edge-x") => (Family::EdgeX, &args[1..]),
         Some("--corner-2x5") => (Family::Corner2x5, &args[1..]),
@@ -508,6 +521,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             let mut table = TranspositionTable::new(1).unwrap();
                             let depth = *depth + u8::from(game % 10 == 1);
                             positions[game]
+                                .positions
                                 .iter()
                                 .map(|&board| label_moves(board, depth, family, map, &mut table))
                                 .collect()

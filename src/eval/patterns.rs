@@ -11,6 +11,7 @@ pub const CORNER_STATES: usize = 3usize.pow(9);
 pub const WEIGHTS_PER_PHASE: usize = LEGACY_WEIGHTS_PER_PHASE + CORNER_STATES;
 pub const EDGE_X_STATES: usize = 9 * STATES;
 pub const CORNER_2X5_STATES: usize = 9 * STATES;
+pub const EDW10_STATES: usize = 9 * STATES;
 pub const FEATURES: usize = 16;
 // Signed byte tables from fit_patterns 20000 15213 8, ordered by phase, family and ternary ID.
 const LEGACY_WEIGHTS: &[u8; PHASES * LEGACY_WEIGHTS_PER_PHASE] = include_bytes!("patterns.bin");
@@ -249,6 +250,46 @@ pub fn corner_2x5_indices(board: Board) -> [u16; 8] {
 }
 
 #[inline(always)]
+fn edw10_band(player: u32, opponent: u32) -> [u16; 2] {
+    const TERNARY: [u16; 1024] = {
+        let mut codes = [0; 1024];
+        let mut bits = 1;
+        while bits < codes.len() {
+            codes[bits] = 3 * codes[bits >> 1] + (bits & 1) as u16;
+            bits += 1;
+        }
+        codes
+    };
+
+    #[inline(always)]
+    fn pack(bits: u32) -> usize {
+        ((bits & 31) | ((bits >> 4) & 224) | ((bits >> 10) & 256) | ((bits >> 16) & 512)) as usize
+    }
+    let left = TERNARY[pack(player)] + 2 * TERNARY[pack(opponent)];
+    let right = TERNARY[pack(player.reverse_bits().swap_bytes())]
+        + 2 * TERNARY[pack(opponent.reverse_bits().swap_bytes())];
+    [left, right]
+}
+
+/// Edge-to-interior wedge, in the eight orientations of A1:E1, B2:D2, C3, B4.
+#[inline]
+pub fn edw10_indices(board: Board) -> [u16; 8] {
+    let (player, opponent) = board.bitboards();
+    let (player_t, opponent_t) = board.symmetry(4).bitboards();
+    let sides =
+        |bits: u64, transposed: u64| [bits, bits.swap_bytes(), transposed, transposed.swap_bytes()];
+    let [p0, p1, p2, p3] = sides(player, player_t).map(|bits| bits as u32);
+    let [o0, o1, o2, o3] = sides(opponent, opponent_t).map(|bits| bits as u32);
+    let [[a, b], [c, d], [e, f], [g, h]] = [
+        edw10_band(p0, o0),
+        edw10_band(p1, o1),
+        edw10_band(p2, o2),
+        edw10_band(p3, o3),
+    ];
+    [a, b, c, d, e, f, g, h]
+}
+
+#[inline(always)]
 fn corner3<const RIGHT: bool>(player: u64, opponent: u64) -> u16 {
     fn pack(bits: u64) -> usize {
         ((bits & 7) | ((bits >> 5) & 0x38) | ((bits >> 10) & 0x1c0)) as usize
@@ -403,6 +444,31 @@ fn legacy_band(weights: &[u8; LEGACY_WEIGHTS_PER_PHASE], player: u16, opponent: 
 mod tests {
     use super::*;
     use crate::board::Color;
+
+    #[test]
+    fn edw10_indices_match_coordinates_under_every_symmetry() {
+        let diagram = "----------XXO---OOOOO---OOOXO---OOOXOOO-OOXXXO--O-OOXX---OOO-XX-";
+        let board = Board::from_diagram(diagram, Color::Black).unwrap();
+        let cells = [0, 1, 2, 3, 4, 9, 10, 11, 18, 25];
+        let mut reference = [0; 8];
+        for symmetry in 0..8 {
+            let (player, opponent) = board.symmetry(symmetry).bitboards();
+            reference[usize::from(symmetry)] = cells
+                .iter()
+                .enumerate()
+                .map(|(i, &cell)| {
+                    let digit = ((player >> cell) & 1) + 2 * ((opponent >> cell) & 1);
+                    digit as u16 * 3u16.pow(i as u32)
+                })
+                .sum();
+        }
+        reference.sort_unstable();
+        for symmetry in 0..8 {
+            let mut actual = edw10_indices(board.symmetry(symmetry));
+            actual.sort_unstable();
+            assert_eq!(actual, reference);
+        }
+    }
 
     #[test]
     fn packed_scores_match_the_training_indices() {

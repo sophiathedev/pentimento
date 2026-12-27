@@ -161,6 +161,8 @@ pub(crate) enum Bound {
     Lower,
 }
 
+const UPPER_WITH_CUTOFF_MOVE: u8 = 3;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
@@ -186,7 +188,7 @@ impl Entry {
 
     pub(crate) fn bound(self) -> Bound {
         match self.move_bound >> 6 {
-            1 => Bound::Upper,
+            1 | UPPER_WITH_CUTOFF_MOVE => Bound::Upper,
             2 => Bound::Lower,
             _ => Bound::Exact,
         }
@@ -239,8 +241,11 @@ impl Bucket {
         let tag = board_tag(position.board);
         let (slot, inserted) = if let Some(slot) = self.find(position.key, || tag) {
             let entry = &mut self.entries[slot];
-            let weaker_bound = entry.depth == incoming.depth
-                && match (entry.bound(), incoming.bound()) {
+            let same_depth = entry.depth == incoming.depth;
+            let old_bound = entry.bound();
+            let new_bound = incoming.bound();
+            let weaker_bound = same_depth
+                && match (old_bound, new_bound) {
                     (Bound::Exact, Bound::Lower | Bound::Upper) => true,
                     (Bound::Lower, Bound::Lower) => incoming.score < entry.score,
                     (Bound::Upper, Bound::Upper) => incoming.score > entry.score,
@@ -249,6 +254,14 @@ impl Bucket {
             if entry.depth > incoming.depth || weaker_bound {
                 entry.generation = incoming.generation;
                 return false;
+            }
+            if same_depth
+                && matches!(new_bound, Bound::Upper)
+                && (matches!(old_bound, Bound::Lower)
+                    || entry.move_bound >> 6 == UPPER_WITH_CUTOFF_MOVE)
+            {
+                // Keep the cutoff move for ordering while storing the new upper bound.
+                incoming.move_bound = (entry.move_bound & 63) | (UPPER_WITH_CUTOFF_MOVE << 6);
             }
             (slot, false)
         } else if let Some(slot) = self.entries.iter().position(|entry| entry.depth == 0) {
@@ -667,7 +680,6 @@ mod tests {
             ((6, 20, Lower), (6, 24, Lower), false),
             ((6, 20, Upper), (6, 16, Upper), false),
             ((6, 20, Lower), (6, 20, Lower), false),
-            ((6, 20, Lower), (6, 24, Upper), false),
             ((6, 20, Lower), (6, 24, Exact), false),
             ((6, 20, Exact), (7, 16, Lower), false),
             ((6, 20, Lower), (5, 24, Exact), true),
@@ -694,5 +706,28 @@ mod tests {
             assert_eq!(hit.generation, table.generation);
             assert_eq!(table.occupied, 1);
         }
+    }
+
+    #[test]
+    fn upper_bounds_keep_the_cutoff_move_at_the_same_depth() {
+        use Bound::{Lower, Upper};
+        let position = Position::new(Board::start(), Color::Black, Rule::Othello);
+        let mut moves = squares(position.board.moves());
+        let cutoff = moves.next().unwrap();
+        let fail_low = moves.next().unwrap();
+        let mut table = TranspositionTable::new(1).unwrap();
+
+        table.store(position, 6, 10, cutoff, Lower);
+        for score in [15, 12] {
+            table.store(position, 6, score, fail_low, Upper);
+            let hit = table.get(position).unwrap();
+            assert_eq!((hit.depth, hit.score, hit.best()), (6, score, cutoff));
+            assert!(matches!(hit.bound(), Upper));
+        }
+
+        table.store(position, 7, 13, fail_low, Upper);
+        let hit = table.get(position).unwrap();
+        assert_eq!((hit.depth, hit.score, hit.best()), (7, 13, fail_low));
+        assert!(matches!(hit.bound(), Upper));
     }
 }

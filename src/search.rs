@@ -1364,7 +1364,7 @@ fn rank_by_mobility(
     moves: u64,
     promotion: Option<(u64, usize)>,
 ) -> impl Iterator<Item = OrderedMove> {
-    let mut ranked = [(0, 0, 0, 0); 64];
+    let mut ranked = [0u32; 64];
     // Keep the per-node buffer small even on positions with many legal moves.
     let mut children = [(0, 0); MOBILITY_CACHE_CAPACITY];
     let len = moves.count_ones() as usize;
@@ -1380,37 +1380,36 @@ fn rank_by_mobility(
         if let Some(child) = children.get_mut(index) {
             *child = (flipped, replies);
         }
-        *entry = (
+        // Sorting one integer preserves the priority of the four fields.
+        *entry = u32::from_be_bytes([
             mobility as u8,
             potential as u8,
             square.index() as u8,
             index as u8,
-        );
+        ]);
     }
     ranked[..len].sort_unstable();
     if let Some((replies, slots)) = promotion
         && let Some(index) = ranked[..len.min(slots)]
             .iter()
-            .position(|&(_, _, square, _)| replies & (1 << square) != 0)
+            .position(|&rank| replies & (1 << rank.to_be_bytes()[2]) != 0)
     {
         // Only promote a move already scheduled for an unreduced search.
         ranked[..=index].rotate_right(1);
     }
-    ranked
-        .into_iter()
-        .take(len)
-        .map(move |(_, _, square, index)| {
-            let square = Square::from_index(square);
-            if let Some(&(flipped, replies)) = children.get(usize::from(index)) {
-                OrderedMove {
-                    flipped,
-                    replies,
-                    square,
-                }
-            } else {
-                OrderedMove::unranked(square)
+    ranked.into_iter().take(len).map(move |rank| {
+        let [_, _, square, index] = rank.to_be_bytes();
+        let square = Square::from_index(square);
+        if let Some(&(flipped, replies)) = children.get(usize::from(index)) {
+            OrderedMove {
+                flipped,
+                replies,
+                square,
             }
-        })
+        } else {
+            OrderedMove::unranked(square)
+        }
+    })
 }
 
 fn terminal(board: Board) -> i32 {
@@ -1689,7 +1688,24 @@ mod tests {
             Color::Black,
         )
         .unwrap();
-        assert!(many_moves.moves().count_ones() as usize > MOBILITY_CACHE_CAPACITY);
+        let moves = many_moves.moves();
+        assert!(moves.count_ones() as usize > MOBILITY_CACHE_CAPACITY);
+        let mut expected: Vec<_> = squares(moves).collect();
+        expected.sort_unstable_by_key(|&square| {
+            let child = many_moves.play(square);
+            let replies = child.moves();
+            let (player, opponent) = child.bitboards();
+            (
+                replies.count_ones() + CORNER_REPLY_PENALTY * (replies & CORNERS).count_ones(),
+                (!(player | opponent) & neighbors(opponent)).count_ones(),
+                square.index(),
+            )
+        });
+        assert!(
+            rank_by_mobility(many_moves, moves, None)
+                .map(|mv| mv.square)
+                .eq(expected)
+        );
         for board in [Board::start(), terminal_move, many_moves] {
             let position = Position::new(board, Color::Black, Rule::Othello);
             let mut table = TranspositionTable::new(1).unwrap();

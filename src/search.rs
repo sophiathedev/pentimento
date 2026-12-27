@@ -41,6 +41,7 @@ const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 4;
 const PROBCUT_MIN_DEPTH: u8 = 6;
+const OTHELLO_PROBCUT_MIN_DEPTH: u8 = 4;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const OTHELLO_PROBCUT_MARGIN_PERCENT: i32 = 40;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
@@ -249,7 +250,7 @@ fn iterative_deepening<'a, const OPENING_CUTOFFS: bool>(
             selectivity: if complete && depth == empties {
                 Selectivity::Exact
             } else if rule == Rule::Othello
-                && depth > PROBCUT_MIN_DEPTH
+                && depth > OTHELLO_PROBCUT_MIN_DEPTH
                 && u32::from(empties) > PROBCUT_MIN_EMPTIES
             {
                 Selectivity::MultiProbCut95
@@ -940,7 +941,12 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         }
 
         let mut preferred = entry.map(|hit| hit.best());
-        if !pv_node && depth >= PROBCUT_MIN_DEPTH && beta.abs() < TERMINAL_UNIT {
+        let probcut_min_depth = if self.rule == Rule::Othello && position.quiescence {
+            OTHELLO_PROBCUT_MIN_DEPTH
+        } else {
+            PROBCUT_MIN_DEPTH
+        };
+        if !pv_node && depth >= probcut_min_depth && beta.abs() < TERMINAL_UNIT {
             let empties = 64 - board.count();
             if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
                 let margin = probcut_margin(self.rule, empties, depth);
@@ -2164,6 +2170,21 @@ mod tests {
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
 
+        let depth = OTHELLO_PROBCUT_MIN_DEPTH;
+        let probe_beta = beta + probcut_margin(Rule::Othello, 60, depth);
+        *search.table = TranspositionTable::new(1).unwrap();
+        search
+            .table
+            .store(probe_position, 2, probe_beta, best, Bound::Lower);
+        for (position, depth, expected) in [
+            (position, depth, Some(beta)),
+            (position, depth - 1, None),
+            (probe_position, depth, None),
+        ] {
+            search.nodes = 0;
+            assert_eq!(search.negamax(position, depth, 0, beta - 1, beta), expected);
+        }
+
         let depth = MULTI_PROBCUT_MIN_DEPTH;
         *search.table = TranspositionTable::new(1).unwrap();
         search.limits.nodes = None;
@@ -2799,8 +2820,11 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut TranspositionTable::new(1).unwrap(),
                 |info| {
-                    if info.depth == PROBCUT_MIN_DEPTH {
+                    if info.depth == OTHELLO_PROBCUT_MIN_DEPTH {
                         assert_eq!(info.selectivity, Selectivity::Unspecified);
+                    }
+                    if info.depth == OTHELLO_PROBCUT_MIN_DEPTH + 1 {
+                        assert_eq!(info.selectivity, Selectivity::MultiProbCut95);
                     }
                     final_result = Some(info);
                 },

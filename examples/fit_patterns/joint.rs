@@ -14,6 +14,9 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "replay.rs"]
+pub(super) mod replay;
+
 const FAMILY_SIZES: [usize; 6] = [
     EDGE_X_STATES,
     CORNER_2X5_STATES,
@@ -33,6 +36,7 @@ struct Sample {
     fixed: i32,
     target: i16,
     terminal: bool,
+    played: bool,
 }
 
 fn feature_maps() -> [Vec<i32>; 6] {
@@ -109,6 +113,7 @@ fn encode(board: Board, target: i16, maps: &[Vec<i32>; 6]) -> Sample {
         fixed,
         target,
         terminal: moves == 0 && !board.can_pass(),
+        played: false,
     }
 }
 
@@ -171,6 +176,9 @@ fn fit(
         let step = 0.018 / (1.0 + epoch as f32 * 0.18);
         for group in &order {
             let best = group.iter().map(|sample| sample.target).min().unwrap();
+            let mistake = group
+                .iter()
+                .any(|sample| sample.played && sample.target - best >= 2 * DISC_UNIT);
             for sample in group.iter().filter(|sample| !sample.terminal) {
                 let weights = &mut weights[sample.phase];
                 let active = &sample.features[..features];
@@ -184,7 +192,9 @@ fn fit(
                 } else {
                     0.5
                 };
-                let delta = (f32::from(sample.target) - prediction).clamp(-96.0, 96.0) * importance;
+                let delta = (f32::from(sample.target) - prediction).clamp(-96.0, 96.0)
+                    * importance
+                    * if mistake { 1.5 } else { 1.0 };
                 for &id in active.iter().filter(|&&id| id != 0) {
                     let index = id.unsigned_abs() as usize;
                     let deviation = weights[index] - f32::from(prior[sample.phase][index]);

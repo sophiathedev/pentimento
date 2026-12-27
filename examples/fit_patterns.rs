@@ -1,6 +1,9 @@
 //! Fit static pattern residuals from self-play or per-move XOT search labels.
 //! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5 | --inner-line | --third-line] GAMES SEED THREADS OUTPUT [XOT DEPTH]
 //! cargo run --release --example fit_patterns -- --joint GAMES SEED THREADS OUTPUT_DIR XOT DEPTH
+//! cargo run --release --example fit_patterns -- --joint-replay GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH
+//! Replay rows contain the opening diagram and side, the final diagram and side, and the
+//! space-separated moves. Separate those three fields with tabs.
 
 #[path = "fit_patterns/joint.rs"]
 mod joint;
@@ -277,28 +280,7 @@ struct XotGame {
 }
 
 fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<XotGame>, Box<dyn Error>> {
-    let mut openings = Vec::new();
-    let mut seen = HashSet::new();
-    for line in std::fs::read_to_string(path)?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-    {
-        let line = line.trim();
-        if line.len() != 16 {
-            return Err("expected compact eight-move XOT openings".into());
-        }
-        let mut board = Board::start();
-        for token in line.as_bytes().as_chunks::<2>().0 {
-            let square = Square::parse(std::str::from_utf8(token)?).ok_or("invalid XOT square")?;
-            if board.moves() & square.bit() == 0 {
-                return Err("illegal XOT move".into());
-            }
-            board = board.play(square);
-        }
-        if seen.insert(board.canonical()) {
-            openings.push((line.to_owned(), board));
-        }
-    }
+    let mut openings = xot_openings(path)?;
     if games > openings.len() {
         return Err(format!(
             "requested {games} games, only {} distinct XOT positions",
@@ -310,7 +292,7 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<XotGame>, Box<dy
     for i in (1..openings.len()).rev() {
         openings.swap(i, rng.next() as usize % (i + 1));
     }
-    seen.clear();
+    let mut seen = HashSet::new();
     Ok(openings
         .into_iter()
         .take(games)
@@ -344,6 +326,32 @@ fn xot_games(path: &str, games: usize, seed: u64) -> Result<Vec<XotGame>, Box<dy
             XotGame { opening, positions }
         })
         .collect())
+}
+
+fn xot_openings(path: &str) -> Result<Vec<(String, Board)>, Box<dyn Error>> {
+    let mut openings = Vec::new();
+    let mut seen = HashSet::new();
+    for line in std::fs::read_to_string(path)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+    {
+        let line = line.trim();
+        if line.len() != 16 {
+            return Err("expected compact eight-move XOT openings".into());
+        }
+        let mut board = Board::start();
+        for token in line.as_bytes().as_chunks::<2>().0 {
+            let square = Square::parse(std::str::from_utf8(token)?).ok_or("invalid XOT square")?;
+            if board.moves() & square.bit() == 0 {
+                return Err("illegal XOT move".into());
+            }
+            board = board.play(square);
+        }
+        if seen.insert(board.canonical()) {
+            openings.push((line.to_owned(), board));
+        }
+    }
+    Ok(openings)
 }
 
 fn label_move(child: Board, depth: u8, table: &mut TranspositionTable) -> i16 {
@@ -478,6 +486,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--joint") {
         return joint::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--joint-replay") {
+        return joint::replay::run(&args[1..]);
     }
     let (family, args) = match args.first().map(String::as_str) {
         Some("--edge-x") => (Family::EdgeX, &args[1..]),

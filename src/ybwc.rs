@@ -18,15 +18,46 @@ pub fn search_with_threads(
     threads: usize,
     report: impl FnMut(Iteration),
 ) -> Option<Action> {
+    search_with_threads_inner::<false>(board, side, rule, limits, stop, table, threads, report)
+}
+
+/// Reuse cutoff history to order shallow null-window nodes in short-clock openings.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_opening_cutoffs(
+    board: Board,
+    side: Color,
+    rule: Rule,
+    limits: Limits,
+    stop: &AtomicBool,
+    table: &mut TranspositionTable,
+    threads: usize,
+    report: impl FnMut(Iteration),
+) -> Option<Action> {
+    search_with_threads_inner::<true>(board, side, rule, limits, stop, table, threads, report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_with_threads_inner<const OPENING_CUTOFFS: bool>(
+    board: Board,
+    side: Color,
+    rule: Rule,
+    limits: Limits,
+    stop: &AtomicBool,
+    table: &mut TranspositionTable,
+    threads: usize,
+    report: impl FnMut(Iteration),
+) -> Option<Action> {
     let threads = threads.clamp(1, MAX_THREADS);
     if threads == 1 || limits.depth < MIN_SPLIT_DEPTH {
-        return search_with_table(board, side, rule, limits, stop, table, report);
+        return search_with_table_inner::<OPENING_CUTOFFS>(
+            board, side, rule, limits, stop, table, report,
+        );
     }
 
     table.new_search();
     iterative_deepening(
         Position::new(board, side, rule),
-        Search::new(rule, limits, stop, table),
+        Search::<_, OPENING_CUTOFFS>::new(rule, limits, stop, table),
         |search, root, effort| split_root(search, root, effort, threads),
         report,
     )
@@ -55,8 +86,8 @@ struct Work {
     interrupted: bool,
 }
 
-fn split_root(
-    search: &mut Search<'_>,
+fn split_root<const OPENING_CUTOFFS: bool>(
+    search: &mut Search<'_, TranspositionTable, OPENING_CUTOFFS>,
     root: Root,
     effort: &mut [u64; 64],
     threads: usize,
@@ -113,7 +144,7 @@ fn split_root(
         thread::scope(|scope| {
             let run = || {
                 let mut table = &table;
-                let mut search = Search::new(
+                let mut search = Search::<_, OPENING_CUTOFFS>::new(
                     *rule,
                     Limits {
                         depth: root.depth,
@@ -206,8 +237,8 @@ fn split_root(
     Some((score, Action::Play(square)))
 }
 
-fn search_siblings<T: SearchTable>(
-    mut search: Search<'_, T>,
+fn search_siblings<T: SearchTable, const OPENING_CUTOFFS: bool>(
+    mut search: Search<'_, T, OPENING_CUTOFFS>,
     root: Root,
     remaining: &[OrderedMove],
     split: &Split,
@@ -334,12 +365,12 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         let mut table = TranspositionTable::default();
-        let mut serial = Search::new(Rule::Othello, limits(), &stop, &mut table);
+        let mut serial = Search::<_>::new(Rule::Othello, limits(), &stop, &mut table);
         serial
             .root_move(root, OrderedMove::unranked(previous), 0, -INF)
             .unwrap();
         let max_nodes = serial.nodes + 8;
-        let mut parallel = Search::new(Rule::Othello, limits(), &stop, &mut table);
+        let mut parallel = Search::<_>::new(Rule::Othello, limits(), &stop, &mut table);
         parallel.limits.nodes = Some(max_nodes);
         let mut effort = [0; 64];
         assert_eq!(

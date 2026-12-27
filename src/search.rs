@@ -13,7 +13,7 @@ use crate::tt::{Bound, DEFAULT_HASH_MIB, Entry, Position, SearchTable, Transposi
 
 #[path = "ybwc.rs"]
 mod ybwc;
-pub use ybwc::{DEFAULT_THREADS, MAX_THREADS, search_with_threads};
+pub use ybwc::{DEFAULT_THREADS, MAX_THREADS, search_with_opening_cutoffs, search_with_threads};
 
 const INF: i32 = 100_000;
 const MAX_PLY: usize = 129;
@@ -139,10 +139,22 @@ pub fn search_with_table(
     table: &mut TranspositionTable,
     report: impl FnMut(Iteration),
 ) -> Option<Action> {
+    search_with_table_inner::<false>(board, side, rule, limits, stop, table, report)
+}
+
+fn search_with_table_inner<const OPENING_CUTOFFS: bool>(
+    board: Board,
+    side: Color,
+    rule: Rule,
+    limits: Limits,
+    stop: &AtomicBool,
+    table: &mut TranspositionTable,
+    report: impl FnMut(Iteration),
+) -> Option<Action> {
     table.new_search();
     iterative_deepening(
         Position::new(board, side, rule),
-        Search::new(rule, limits, stop, table),
+        Search::<_, OPENING_CUTOFFS>::new(rule, limits, stop, table),
         Search::root,
         report,
     )
@@ -157,10 +169,14 @@ struct Root {
     window: [i32; 2],
 }
 
-fn iterative_deepening<'a>(
+fn iterative_deepening<'a, const OPENING_CUTOFFS: bool>(
     root: Position,
-    mut search: Search<'a>,
-    mut search_root: impl FnMut(&mut Search<'a>, Root, &mut [u64; 64]) -> Option<(i32, Action)>,
+    mut search: Search<'a, TranspositionTable, OPENING_CUTOFFS>,
+    mut search_root: impl FnMut(
+        &mut Search<'a, TranspositionTable, OPENING_CUTOFFS>,
+        Root,
+        &mut [u64; 64],
+    ) -> Option<(i32, Action)>,
     mut report: impl FnMut(Iteration),
 ) -> Option<Action> {
     let board = root.board;
@@ -327,7 +343,7 @@ fn aspiration_window(depth: u8, scores: [Option<i32>; 4]) -> [i32; 2] {
     [center - margin, center + margin]
 }
 
-struct Search<'a, T = TranspositionTable> {
+struct Search<'a, T = TranspositionTable, const OPENING_CUTOFFS: bool = false> {
     rule: Rule,
     stop: &'a AtomicBool,
     split_stop: Option<&'a AtomicBool>,
@@ -446,7 +462,7 @@ impl CutoffHistory {
     }
 }
 
-impl<'a, T: SearchTable> Search<'a, T> {
+impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTOFFS> {
     fn new(rule: Rule, limits: Limits, stop: &'a AtomicBool, table: &'a mut T) -> Self {
         Self {
             rule,
@@ -984,6 +1000,20 @@ impl<'a, T: SearchTable> Search<'a, T> {
             }
         }
 
+        if OPENING_CUTOFFS
+            && !pv_node
+            && self.rule == Rule::Othello
+            && position.quiescence
+            && depth <= 3
+            && preferred.is_none()
+            && moves & CORNERS == 0
+            && moves.count_ones() > 1
+        {
+            let side = usize::from(position.side == Color::White);
+            let previous = position.previous_square.map(usize::from);
+            preferred = squares(self.cutoff_history[side].first(moves, previous)).next();
+        }
+
         // A TT move or a legal corner already gives the search a cheap first candidate.
         if preferred.is_none()
             && depth >= SHALLOW_ORDER_MIN_DEPTH
@@ -1448,7 +1478,7 @@ mod tests {
         let position = Position::new(board, Color::White, Rule::Othello);
         let mut table = TranspositionTable::default();
         let stop = AtomicBool::new(false);
-        let mut search = Search {
+        let mut search = Search::<_> {
             rule: Rule::Othello,
             stop: &stop,
             split_stop: None,
@@ -1510,7 +1540,7 @@ mod tests {
             soft_time: None,
             root_moves: None,
         };
-        let mut search = Search::new(Rule::Othello, limits, &stop, &mut table);
+        let mut search = Search::<_>::new(Rule::Othello, limits, &stop, &mut table);
         let history = &mut search.cutoff_history[0];
         for _ in 0..2 {
             history.record(global, true);
@@ -1540,6 +1570,39 @@ mod tests {
             assert_eq!(search.negamax(position, 1, 0, beta, beta + 1), Some(beta));
         }
         assert_eq!(search.cutoff_history[0].replies[previous].confidence, 1);
+    }
+
+    #[test]
+    fn opening_cutoffs_try_the_learned_reply_first_at_depth_two() {
+        fn first<const OPENING_CUTOFFS: bool>(position: Position, learned: Square) -> Square {
+            let stop = AtomicBool::new(false);
+            let mut table = TranspositionTable::new(1).unwrap();
+            let mut search = Search::<_, OPENING_CUTOFFS>::new(
+                Rule::Othello,
+                Limits {
+                    depth: 2,
+                    nodes: None,
+                    time: None,
+                    soft_time: None,
+                    root_moves: None,
+                },
+                &stop,
+                &mut table,
+            );
+            search.cutoff_history[0].preferred = learned.bit();
+            let beta = 1 - TERMINAL_UNIT;
+            assert!(search.negamax(position, 2, 0, beta - 1, beta).unwrap() >= beta);
+            search.table.get(position).unwrap().best()
+        }
+
+        let position = Position::new(Board::start(), Color::Black, Rule::Othello);
+        let moves = position.moves();
+        let learned = squares(moves).last().unwrap();
+        assert_eq!(
+            first::<false>(position, learned),
+            squares(moves).next().unwrap()
+        );
+        assert_eq!(first::<true>(position, learned), learned);
     }
 
     #[test]
@@ -1749,7 +1812,7 @@ mod tests {
 
         let mut table = TranspositionTable::default();
         let stop = AtomicBool::new(false);
-        let mut search = Search {
+        let mut search = Search::<_> {
             rule: Rule::Othello,
             stop: &stop,
             split_stop: None,
@@ -1819,7 +1882,7 @@ mod tests {
         let alpha = reference(board, depth);
         let position = Position::new(board, Color::Black, Rule::Othello);
         let mut table = TranspositionTable::new(1).unwrap();
-        let mut search = Search {
+        let mut search = Search::<_> {
             rule: Rule::Othello,
             stop: &AtomicBool::new(false),
             split_stop: None,
@@ -1908,7 +1971,7 @@ mod tests {
         ] {
             let mut table = TranspositionTable::new(1).unwrap();
             table.store(target, child_depth, score, reply, bound);
-            let mut search = Search {
+            let mut search = Search::<_> {
                 rule: Rule::Othello,
                 stop: &AtomicBool::new(false),
                 split_stop: None,
@@ -1968,7 +2031,7 @@ mod tests {
         assert_eq!(probe_beta, beta + 7);
         assert_eq!(probcut_margin(60, depth + 1), 8);
         let mut table = TranspositionTable::new(1).unwrap();
-        let mut search = Search {
+        let mut search = Search::<_> {
             rule: Rule::Othello,
             stop: &AtomicBool::new(false),
             split_stop: None,
@@ -2315,7 +2378,7 @@ mod tests {
         let expected = i32::from(best.margin) * TERMINAL_UNIT;
         let stop = AtomicBool::new(false);
         let mut table = TranspositionTable::default();
-        let mut search = Search::new(
+        let mut search = Search::<_>::new(
             Rule::Othello,
             Limits {
                 depth: empties,
@@ -2354,7 +2417,7 @@ mod tests {
         let shared = table.share();
         let mut handle = &shared;
         let depth = (64 - board.count()) as u8;
-        let mut search = Search::new(
+        let mut search = Search::<_>::new(
             Rule::Othello,
             Limits {
                 depth,
@@ -2391,7 +2454,7 @@ mod tests {
         let mut table = TranspositionTable::default();
         table.remember_endgame(board, proof);
         let stop = AtomicBool::new(false);
-        let mut search = Search::new(
+        let mut search = Search::<_>::new(
             Rule::Othello,
             Limits {
                 depth: 1,
@@ -2431,7 +2494,7 @@ mod tests {
             let hit_score = threshold + SINGULAR_MARGIN + margin_in_discs(i32::from(depth));
             let mut table = TranspositionTable::new(1).unwrap();
             table.store(position, depth - 1, hit_score, preferred, Bound::Lower);
-            let mut search = Search {
+            let mut search = Search::<_> {
                 rule: Rule::Othello,
                 stop: &AtomicBool::new(false),
                 split_stop: None,
@@ -2515,7 +2578,7 @@ mod tests {
             expected + 3 * ASPIRATION_MARGIN,
         ] {
             let mut table = TranspositionTable::default();
-            let mut search = Search {
+            let mut search = Search::<_> {
                 rule: Rule::Othello,
                 stop: &stop,
                 split_stop: None,

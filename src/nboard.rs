@@ -56,7 +56,7 @@ pub fn run(
         threads,
         legacy,
         worker: None,
-        table: None,
+        tables: [None, None],
     };
     send(format_args!("set myname Pentimento"))?;
     for line in lines {
@@ -74,12 +74,13 @@ struct Session {
     threads: usize,
     legacy: bool,
     worker: Option<Worker>,
-    table: Option<TranspositionTable>,
+    tables: [Option<TranspositionTable>; 2],
 }
 
 struct Worker {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<Option<TranspositionTable>>,
+    table_slot: usize,
 }
 
 impl Session {
@@ -154,7 +155,9 @@ impl Session {
         let depth = self.depth;
         let hash_mib = self.hash_mib;
         let threads = self.threads;
-        let mut table = self.table.take();
+        // FlipSight can reuse this process for a match at a different time control.
+        let table_slot = usize::from(!hint && game.one_minute_game());
+        let mut table = self.tables[table_slot].take();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let thread = thread::Builder::new()
@@ -165,14 +168,18 @@ impl Session {
                 );
                 table
             })?;
-        self.worker = Some(Worker { stop, thread });
+        self.worker = Some(Worker {
+            stop,
+            thread,
+            table_slot,
+        });
         Ok(())
     }
 
     fn cancel(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.stop.store(true, Ordering::Relaxed);
-            self.table = worker.thread.join().ok().flatten();
+            self.tables[worker.table_slot] = worker.thread.join().ok().flatten();
         }
     }
 }
@@ -251,7 +258,12 @@ fn think(
     );
     let elapsed = start.elapsed();
     let mut score = None;
-    let action = search::search_with_threads(
+    let search_game = if hard.is_some() && game.opening_cutoffs() {
+        search::search_with_opening_cutoffs
+    } else {
+        search::search_with_threads
+    };
+    let action = search_game(
         board,
         game.side,
         Rule::Othello,
@@ -265,7 +277,7 @@ fn think(
         stop,
         table,
         threads,
-        |iteration| {
+        |iteration: search::Iteration| {
             let eval = search::score_in_discs(iteration.score).clamp(-64, 64);
             score = Some(eval);
             let depth = iteration.depth;
@@ -326,6 +338,7 @@ struct Game {
     board: Board,
     side: Color,
     clocks: [Option<Clock>; 2],
+    one_minute_clock: bool,
 }
 
 impl Default for Game {
@@ -334,6 +347,7 @@ impl Default for Game {
             board: Board::start(),
             side: Color::Black,
             clocks: [None; 2],
+            one_minute_clock: false,
         }
     }
 }
@@ -389,6 +403,8 @@ impl Game {
                     let clock = Clock::parse(value)?;
                     let timed = !clock.remaining.is_zero() || !clock.increment.is_zero();
                     game.clocks = [timed.then_some(clock); 2];
+                    game.one_minute_clock =
+                        clock.remaining == Duration::from_secs(60) && clock.increment.is_zero();
                 }
                 "TB" => game.clocks[Color::Black as usize] = Some(Clock::parse(value)?),
                 "TW" => game.clocks[Color::White as usize] = Some(Clock::parse(value)?),
@@ -432,6 +448,19 @@ impl Game {
         }
         self.side = self.side.other();
         Ok(())
+    }
+
+    fn one_minute_game(self) -> bool {
+        self.one_minute_clock
+            && self
+                .clocks
+                .iter()
+                .flatten()
+                .all(|clock| clock.increment.is_zero())
+    }
+
+    fn opening_cutoffs(self) -> bool {
+        self.one_minute_game() && (12..=18).contains(&self.board.count())
     }
 
     fn budget(self) -> Option<crate::game_clock::Budget> {
@@ -531,5 +560,30 @@ mod tests {
         let exhausted = Game::parse("(;GM[Othello]TB[0]TW[180];)").unwrap();
         let budget = exhausted.budget().unwrap();
         assert_eq!((budget.soft, budget.hard), (Duration::ZERO, Duration::ZERO));
+    }
+
+    #[test]
+    fn opening_cutoffs_require_an_explicit_minute_without_increment() {
+        let diagram = "------------------X--OO----XXOX----OOX-----OX-------------------";
+        for (clocks, enabled) in [
+            ("TI[60/0]TB[57]TW[55]", true),
+            ("TI[180/0]TB[57]TW[55]", false),
+            ("TB[57]TW[55]", false),
+            ("TI[60/1]TB[57]TW[55]", false),
+            ("TI[60/0]TB[57]TW[55/1]", false),
+        ] {
+            let mut game =
+                Game::parse(&format!("(;GM[Othello]{clocks}BO[8 {diagram} *];)")).unwrap();
+            assert_eq!(game.board.count(), 12);
+            assert_eq!(game.opening_cutoffs(), enabled, "{clocks}");
+            assert_eq!(game.clocks[0].unwrap().remaining, Duration::from_secs(57));
+            while game.board.count() < 19 {
+                let square = pentimento::board::squares(game.board.moves())
+                    .next()
+                    .unwrap();
+                game.play(&square.to_string()).unwrap();
+            }
+            assert!(!game.opening_cutoffs(), "{clocks}");
+        }
     }
 }

@@ -76,8 +76,12 @@ impl Default for Uci {
 }
 
 fn main() -> io::Result<()> {
-    let mut uci = Uci::default();
     let mut lines = io::stdin().lock().lines();
+    if std::env::args_os().skip(1).any(|arg| arg == "--nboard") {
+        return nboard::run(lines, false, DEFAULT_THREADS);
+    }
+
+    let mut uci = Uci::default();
     while let Some(line) = lines.next() {
         let line = line?;
         let tokens: Vec<_> = line.split_ascii_whitespace().collect();

@@ -41,7 +41,7 @@ const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 4;
 const PROBCUT_MIN_DEPTH: u8 = 6;
-const OTHELLO_PROBCUT_MIN_DEPTH: u8 = 4;
+const OTHELLO_PROBCUT_MIN_DEPTH: u8 = 3;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
 const OTHELLO_PROBCUT_MARGIN_PERCENT: i32 = 40;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
@@ -949,13 +949,13 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         if !pv_node && depth >= probcut_min_depth && beta.abs() < TERMINAL_UNIT {
             let empties = 64 - board.count();
             if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
-                let margin = probcut_margin(self.rule, empties, depth);
+                let margin = probcut_margin(self.rule, empties, depth) + i32::from(depth == 3);
                 let probe_beta = beta + margin;
                 if probe_beta < TERMINAL_UNIT
                     && model_score_in_discs(evaluate(board, moves)) >= beta + (margin + 1) / 2
                 {
                     // Match leaf parity. Depth 2–3 is below both LMR and ProbCut.
-                    let probe_depth = 2 + depth % 2;
+                    let probe_depth = if depth == 3 { 1 } else { 2 + depth % 2 };
                     // Keep the static leaf scores used to set the ProbCut margins.
                     let probe_position = position.without_quiescence();
                     let probe =
@@ -1009,8 +1009,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
             }
         }
 
-        if OPENING_CUTOFFS
-            && !pv_node
+        if !pv_node
             && self.rule == Rule::Othello
             && position.quiescence
             && depth <= 3
@@ -1654,10 +1653,7 @@ mod tests {
         let position = Position::new(Board::start(), Color::Black, Rule::Othello);
         let moves = position.moves();
         let learned = squares(moves).last().unwrap();
-        assert_eq!(
-            first::<false>(position, learned),
-            squares(moves).next().unwrap()
-        );
+        assert_eq!(first::<false>(position, learned), learned);
         assert_eq!(first::<true>(position, learned), learned);
     }
 
@@ -2170,7 +2166,22 @@ mod tests {
         search.nodes = 0;
         assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
 
-        let depth = OTHELLO_PROBCUT_MIN_DEPTH;
+        *search.table = TranspositionTable::new(1).unwrap();
+        search.limits.nodes = Some(3);
+        search.nodes = 0;
+        let shallow_beta = -90;
+        assert_eq!(
+            search.negamax(position, 3, 0, shallow_beta - 1, shallow_beta),
+            Some(shallow_beta)
+        );
+        search.nodes = 0;
+        assert_eq!(
+            search.negamax(probe_position, 3, 0, shallow_beta - 1, shallow_beta),
+            None
+        );
+        search.limits.nodes = Some(2);
+
+        let depth = 4;
         let probe_beta = beta + probcut_margin(Rule::Othello, 60, depth);
         *search.table = TranspositionTable::new(1).unwrap();
         search

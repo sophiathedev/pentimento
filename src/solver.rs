@@ -19,6 +19,7 @@ const ANALYSIS_TABLE_BITS: u32 = 19;
 const MIN_TT_EMPTIES: u32 = 7;
 const MIN_CHILD_CUTOFF_EMPTIES: u32 = 12;
 const MIN_PATTERN_ORDER_EMPTIES: u32 = 11;
+const REGION_PARITY_EMPTIES: std::ops::RangeInclusive<u32> = 13..=18;
 const MIN_SHALLOW_ORDER_EMPTIES: u32 = 21;
 const PATTERN_ORDER_DIVISOR: i32 = 16;
 const SELECTIVE_MIN_EMPTIES: u32 = 12;
@@ -410,14 +411,18 @@ impl<F: FnMut(u64) -> bool, const CHILD_CAPACITY: usize> Search<F, CHILD_CAPACIT
             }
         }
         if remaining >= 6 && moves != 0 {
-            let odd = odd_quadrants(empties);
+            let count = moves.count_ones() as usize;
+            let odd = if !SELECTIVE && REGION_PARITY_EMPTIES.contains(&remaining) && count > 1 {
+                odd_region_moves(empties, moves)
+            } else {
+                odd_quadrants(empties)
+            };
             let mut children = [Child {
                 board,
                 moves,
                 square: first,
                 order: 0,
             }; CHILD_CAPACITY];
-            let count = moves.count_ones() as usize;
             let use_patterns = remaining >= MIN_PATTERN_ORDER_EMPTIES && count > 1;
             let shallow_order =
                 Self::ANALYSIS && !SELECTIVE && remaining >= MIN_SHALLOW_ORDER_EMPTIES && count > 1;
@@ -755,10 +760,52 @@ fn odd_quadrants(empties: u64) -> u64 {
     (cols & 0x0000_0011_0000_0011).wrapping_mul(0x0f0f_0f0f)
 }
 
+#[inline]
+fn orthogonal_neighbors(bits: u64) -> u64 {
+    ((bits & !H_FILE) << 1) | ((bits & !A_FILE) >> 1) | (bits << 8) | (bits >> 8)
+}
+
+fn odd_region_moves(empties: u64, moves: u64) -> u64 {
+    let linked = empties & orthogonal_neighbors(empties);
+    let mut pending = moves & linked;
+    let mut odd = moves & !linked;
+    // Isolated squares are already odd. Grow only regions with a candidate move.
+    while pending != 0 {
+        let mut region = pending.isolate_lowest_one();
+        loop {
+            let grown = region | (orthogonal_neighbors(region) & linked);
+            if grown == region {
+                break;
+            }
+            region = grown;
+        }
+        if region.count_ones() & 1 != 0 {
+            odd |= region & pending;
+        }
+        pending &= !region;
+    }
+    odd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::board::Color;
+
+    #[test]
+    fn odd_regions_follow_edges_across_quadrants_without_wrapping() {
+        let bits = |squares: &[&str]| {
+            squares.iter().fold(0, |mask, square| {
+                mask | Square::parse(square).unwrap().bit()
+            })
+        };
+        let empties = bits(&["d1", "e1", "e2", "f3", "g5", "h5", "h7", "a8"]);
+        let candidates = bits(&["d1", "e2", "f3", "g5", "h7", "a8"]);
+        assert_eq!(
+            odd_region_moves(empties, candidates),
+            bits(&["d1", "e2", "f3", "h7", "a8"])
+        );
+    }
 
     #[test]
     fn stability_counts_corner_runs_and_full_edges() {

@@ -21,6 +21,7 @@ const ASPIRATION_MIN_DEPTH: u8 = 5;
 const ASPIRATION_MARGIN: i32 = 7;
 const ASPIRATION_LATEST_MARGIN: i32 = 5;
 const MOBILITY_ORDER_MIN_DEPTH: u8 = 4;
+const DEFER_MOBILITY_SORT_MIN_MOVES: usize = 6;
 const MOBILITY_CACHE_CAPACITY: usize = 16;
 const CORNER_REPLY_PENALTY: u32 = 2;
 const SHALLOW_ORDER_MIN_DEPTH: u8 = 7;
@@ -41,6 +42,7 @@ const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 4;
 const PROBCUT_MIN_DEPTH: u8 = 6;
 const PROBCUT_MIN_EMPTIES: u32 = 24;
+const OTHELLO_PROBCUT_MARGIN_PERCENT: i32 = 40;
 const MULTI_PROBCUT_MIN_DEPTH: u8 = 10;
 const MULTI_PROBCUT_MAX_DEPTH: u8 = 13;
 const ETC_MIN_DEPTH: u8 = 7;
@@ -77,7 +79,7 @@ fn margin_in_discs(units: i32) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selectivity {
     Exact,
-    /// Target agreement for the calibrated Multi-ProbCut policy.
+    /// Target fail-high agreement against full-depth search on sampled XOT windows.
     MultiProbCut95,
     Unspecified,
 }
@@ -213,11 +215,6 @@ fn iterative_deepening<'a, const OPENING_CUTOFFS: bool>(
     let max_depth = search.limits.depth.min(empties);
     // Standard XOT starts at 12 discs after eight placements.
     let opening_clock = rule == Rule::Othello && (12..=24).contains(&occupied);
-    let selectivity = if rule == Rule::Othello {
-        Selectivity::MultiProbCut95
-    } else {
-        Selectivity::Unspecified
-    };
     let mut scores = [None; 4];
     let mut stable_iterations = 0;
     let mut previous_finish = Duration::ZERO;
@@ -251,8 +248,13 @@ fn iterative_deepening<'a, const OPENING_CUTOFFS: bool>(
             depth,
             selectivity: if complete && depth == empties {
                 Selectivity::Exact
+            } else if rule == Rule::Othello
+                && depth > PROBCUT_MIN_DEPTH
+                && u32::from(empties) > PROBCUT_MIN_EMPTIES
+            {
+                Selectivity::MultiProbCut95
             } else {
-                selectivity
+                Selectivity::Unspecified
             },
             complete,
             seldepth: search.seldepth,
@@ -941,7 +943,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         if !pv_node && depth >= PROBCUT_MIN_DEPTH && beta.abs() < TERMINAL_UNIT {
             let empties = 64 - board.count();
             if empties >= PROBCUT_MIN_EMPTIES && u32::from(depth) < empties {
-                let margin = probcut_margin(empties, depth);
+                let margin = probcut_margin(self.rule, empties, depth);
                 let probe_beta = beta + margin;
                 if probe_beta < TERMINAL_UNIT
                     && model_score_in_discs(evaluate(board, moves)) >= beta + (margin + 1) / 2
@@ -975,7 +977,8 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
                     } else if depth >= MULTI_PROBCUT_MIN_DEPTH
                         && entry.is_none_or(|hit| hit.depth <= verify_depth)
                     {
-                        let verify_beta = beta + probcut_verification_margin(empties, depth);
+                        let verify_beta =
+                            beta + probcut_verification_margin(self.rule, empties, depth);
                         // A much weaker first probe rarely pays for a second search.
                         if probe >= verify_beta {
                             let verify = self.negamax(
@@ -1063,8 +1066,15 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
             };
         let replies = previous.map_or(0, |previous| self.continuation.replies[previous]);
         let mut tried = 0;
-        for (index, mv) in
-            ordered(board, moves, preferred, depth, (replies, full_depth)).enumerate()
+        for (index, mv) in ordered(
+            board,
+            moves,
+            preferred,
+            depth,
+            (replies, full_depth),
+            !pv_node,
+        )
+        .enumerate()
         {
             let square = mv.square;
             let child = mv.play(position, depth > 2);
@@ -1148,7 +1158,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
     ) -> Option<bool> {
         // Search the children directly so the excluded node never probes or stores its TT bound.
         let child_depth = depth - 1;
-        for mv in ordered(position.board, alternatives, None, depth, (0, 0)) {
+        for mv in ordered(position.board, alternatives, None, depth, (0, 0), false) {
             let child = mv.play(position, child_depth >= 2);
             let score = -self.negamax(child, child_depth, ply + 1, -threshold, 1 - threshold)?;
             if score >= threshold {
@@ -1178,7 +1188,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
 
     fn shallow_preferred(&mut self, position: Position, moves: u64, ply: usize) -> Option<Square> {
         let candidates =
-            rank_by_mobility(position.board, moves, None).take(SHALLOW_ORDER_CANDIDATES);
+            rank_by_mobility(position.board, moves, None, false).take(SHALLOW_ORDER_CANDIDATES);
         let mut best = None;
         let mut score = -INF;
         for mv in candidates {
@@ -1225,7 +1235,15 @@ fn deeper_tt_cutoff(hit: Entry, depth: u8, alpha: i32, beta: i32) -> Option<i32>
     }
 }
 
-fn probcut_margin(empties: u32, depth: u8) -> i32 {
+fn calibrated_probcut_margin(rule: Rule, margin: i32) -> i32 {
+    if rule == Rule::Othello {
+        (margin * OTHELLO_PROBCUT_MARGIN_PERCENT + 99) / 100
+    } else {
+        margin
+    }
+}
+
+fn probcut_margin(rule: Rule, empties: u32, depth: u8) -> i32 {
     let (shallow_margin, deep_margin) = match empties {
         44.. => (56, 64),
         32..=43 => (88, 104),
@@ -1236,17 +1254,24 @@ fn probcut_margin(empties: u32, depth: u8) -> i32 {
     } else {
         deep_margin
     };
-    margin_in_discs(phase_margin) + i32::from(depth.saturating_sub(10))
+    calibrated_probcut_margin(
+        rule,
+        margin_in_discs(phase_margin) + i32::from(depth.saturating_sub(10)),
+    )
 }
 
-fn probcut_verification_margin(empties: u32, depth: u8) -> i32 {
+fn probcut_verification_margin(rule: Rule, empties: u32, depth: u8) -> i32 {
     let phase_margin = match empties {
         44.. => 44,
         32..=43 => 88,
         _ => 112,
     };
     // This probe only chooses an ordering move, so keep it below the cutoff threshold.
-    phase_margin / MODEL_UNITS_PER_DISC + i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH))
+    calibrated_probcut_margin(
+        rule,
+        phase_margin / MODEL_UNITS_PER_DISC
+            + i32::from(depth.saturating_sub(MULTI_PROBCUT_MIN_DEPTH)),
+    )
 }
 
 fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> {
@@ -1260,8 +1285,10 @@ fn multi_probcut_margin(empties: u32, depth: u8, scout_gap: i32) -> Option<i32> 
         32..=43 => (64, 64),
         _ => (96, 96),
     };
-    (scout_gap >= margin_in_discs(scout_floor)).then_some(margin_in_discs(
-        margin + 4 * i32::from(depth.saturating_sub(11)),
+    let scout_floor = calibrated_probcut_margin(Rule::Othello, margin_in_discs(scout_floor));
+    (scout_gap >= scout_floor).then_some(calibrated_probcut_margin(
+        Rule::Othello,
+        margin_in_discs(margin + 4 * i32::from(depth.saturating_sub(11))),
     ))
 }
 
@@ -1318,6 +1345,7 @@ fn ordered(
     preferred: Option<Square>,
     depth: u8,
     continuation: (u64, usize),
+    defer_sort: bool,
 ) -> impl Iterator<Item = OrderedMove> {
     let (replies, full_depth) = continuation;
     let mut first = preferred.map_or(0, Square::bit) & moves;
@@ -1346,7 +1374,7 @@ fn ordered(
             Some(OrderedMove::unranked(square))
         } else if rank {
             ranked
-                .get_or_insert_with(|| rank_by_mobility(board, rest, promotion))
+                .get_or_insert_with(|| rank_by_mobility(board, rest, promotion, defer_sort))
                 .next()
         } else {
             tail.next().map(OrderedMove::unranked)
@@ -1386,13 +1414,14 @@ fn root_order(
                 .map(|(_, index)| Square::from_index(index as u8)),
         )
         .map(OrderedMove::unranked)
-        .chain(ordered(board, remaining, None, depth, (0, 0)))
+        .chain(ordered(board, remaining, None, depth, (0, 0), false))
 }
 
 fn rank_by_mobility(
     board: Board,
     moves: u64,
     promotion: Option<(u64, usize)>,
+    defer_sort: bool,
 ) -> impl Iterator<Item = OrderedMove> {
     let mut ranked = [0u32; 64];
     // Keep the per-node buffer small even on positions with many legal moves.
@@ -1418,7 +1447,18 @@ fn rank_by_mobility(
             index as u8,
         ]);
     }
-    ranked[..len].sort_unstable();
+    // A continuation promotion needs the sorted unreduced prefix before the first move.
+    let defer_sort = defer_sort && promotion.is_none() && len >= DEFER_MOBILITY_SORT_MIN_MOVES;
+    if defer_sort {
+        let (best, _) = ranked[..len]
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, rank)| *rank)
+            .unwrap();
+        ranked.swap(0, best);
+    } else {
+        ranked[..len].sort_unstable();
+    }
     if let Some((replies, slots)) = promotion
         && let Some(index) = ranked[..len.min(slots)]
             .iter()
@@ -1427,18 +1467,28 @@ fn rank_by_mobility(
         // Only promote a move already scheduled for an unreduced search.
         ranked[..=index].rotate_right(1);
     }
-    ranked.into_iter().take(len).map(move |rank| {
-        let [_, _, square, index] = rank.to_be_bytes();
-        let square = Square::from_index(square);
-        if let Some(&(flipped, replies)) = children.get(usize::from(index)) {
-            OrderedMove {
-                flipped,
-                replies,
-                square,
-            }
-        } else {
-            OrderedMove::unranked(square)
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        if next == len {
+            return None;
         }
+        if next == 1 && defer_sort {
+            ranked[1..len].sort_unstable();
+        }
+        let [_, _, square, index] = ranked[next].to_be_bytes();
+        next += 1;
+        let square = Square::from_index(square);
+        Some(
+            if let Some(&(flipped, replies)) = children.get(usize::from(index)) {
+                OrderedMove {
+                    flipped,
+                    replies,
+                    square,
+                }
+            } else {
+                OrderedMove::unranked(square)
+            },
+        )
     })
 }
 
@@ -1619,7 +1669,7 @@ mod tests {
         assert_ne!(previous.bit() & moves, 0);
         let depth = 4;
         let mut effort = [0; 64];
-        let initial: Vec<_> = ordered(board, moves, Some(previous), depth, (0, 0))
+        let initial: Vec<_> = ordered(board, moves, Some(previous), depth, (0, 0), false)
             .map(|mv| mv.square)
             .collect();
         let late = *initial.last().unwrap();
@@ -1646,6 +1696,7 @@ mod tests {
             Some(preferred),
             MOBILITY_ORDER_MIN_DEPTH,
             (0, 0),
+            false,
         )
         .map(|mv| mv.square)
         .collect();
@@ -1668,20 +1719,34 @@ mod tests {
     fn continuation_changes_only_the_order_of_full_depth_moves() {
         let board = Board::start();
         let moves = board.moves();
-        let baseline: Vec<_> = ordered(board, moves, None, 6, (0, 0))
+        let baseline: Vec<_> = ordered(board, moves, None, 6, (0, 0), false)
             .map(|mv| mv.square)
             .collect();
         let mut history = ContinuationHistory::new();
         history.record_cutoff(0, baseline[1], 6, 0);
         assert!(
-            ordered(board, moves, None, 6, (history.replies[0], LMR_FIRST_MOVE))
-                .map(|mv| mv.square)
-                .eq([baseline[1], baseline[0], baseline[2], baseline[3]])
+            ordered(
+                board,
+                moves,
+                None,
+                6,
+                (history.replies[0], LMR_FIRST_MOVE),
+                true
+            )
+            .map(|mv| mv.square)
+            .eq([baseline[1], baseline[0], baseline[2], baseline[3]])
         );
         assert!(
-            ordered(board, moves, None, 6, (baseline[3].bit(), LMR_FIRST_MOVE))
-                .map(|mv| mv.square)
-                .eq(baseline.iter().copied())
+            ordered(
+                board,
+                moves,
+                None,
+                6,
+                (baseline[3].bit(), LMR_FIRST_MOVE),
+                true
+            )
+            .map(|mv| mv.square)
+            .eq(baseline.iter().copied())
         );
         assert!(
             ordered(
@@ -1689,13 +1754,14 @@ mod tests {
                 moves,
                 Some(baseline[0]),
                 6,
-                (baseline[2].bit(), LMR_FIRST_MOVE)
+                (baseline[2].bit(), LMR_FIRST_MOVE),
+                true,
             )
             .map(|mv| mv.square)
             .eq([baseline[0], baseline[2], baseline[1], baseline[3]])
         );
         assert!(
-            ordered(board, moves, None, 4, (baseline[3].bit(), 6))
+            ordered(board, moves, None, 4, (baseline[3].bit(), 6), true)
                 .map(|mv| mv.square)
                 .eq([baseline[3], baseline[0], baseline[1], baseline[2]])
         );
@@ -1718,7 +1784,7 @@ mod tests {
         assert_ne!(risky_replies & CORNERS, 0);
         assert_eq!(safe_replies & CORNERS, 0);
         assert!(
-            rank_by_mobility(board, moves, None)
+            rank_by_mobility(board, moves, None, false)
                 .map(|mv| mv.square)
                 .eq([safe, risky])
         );
@@ -1733,7 +1799,7 @@ mod tests {
                 + CORNER_REPLY_PENALTY * (risky_replies & CORNERS).count_ones()
         );
         assert!(
-            rank_by_mobility(board, moves, None)
+            rank_by_mobility(board, moves, None, false)
                 .map(|mv| mv.square)
                 .eq([fewer_targets, risky])
         );
@@ -1765,7 +1831,7 @@ mod tests {
             )
         });
         assert!(
-            rank_by_mobility(many_moves, moves, None)
+            rank_by_mobility(many_moves, moves, None, true)
                 .map(|mv| mv.square)
                 .eq(expected)
         );
@@ -1773,7 +1839,7 @@ mod tests {
             let position = Position::new(board, Color::Black, Rule::Othello);
             let mut table = TranspositionTable::new(1).unwrap();
             let mut cached = 0;
-            for mv in rank_by_mobility(board, board.moves(), None) {
+            for mv in rank_by_mobility(board, board.moves(), None, true) {
                 cached += usize::from(mv.flipped != 0);
                 let child = mv.play(position, true);
                 let expected = position.play(mv.square, true);
@@ -1790,6 +1856,29 @@ mod tests {
     }
 
     #[test]
+    fn deferred_mobility_sort_preserves_move_order_and_cached_data() {
+        let board = Board::from_diagram(
+            "---O--O--OXOO-O-XXXXXXO--XOOXO----XOOO----XO-O----O--O---O---O--",
+            Color::Black,
+        )
+        .unwrap();
+        let moves = board.moves();
+        let data = |mv: OrderedMove| (mv.square, mv.flipped, mv.replies);
+        let reply = rank_by_mobility(board, moves, None, false)
+            .nth(2)
+            .unwrap()
+            .square;
+        assert!(moves.count_ones() as usize >= DEFER_MOBILITY_SORT_MIN_MOVES);
+        for promotion in [None, Some((reply.bit(), 3))] {
+            assert!(
+                rank_by_mobility(board, moves, promotion, true)
+                    .map(data)
+                    .eq(rank_by_mobility(board, moves, promotion, false).map(data))
+            );
+        }
+    }
+
+    #[test]
     fn shallow_order_selects_the_best_candidate_within_the_node_limit() {
         let board = Board::from_diagram(
             "-------------------XXOX----OOOO---OOXX---OO---------------------",
@@ -1799,7 +1888,7 @@ mod tests {
         let moves = board.moves();
         assert_eq!(moves.count_ones(), SHALLOW_ORDER_MIN_MOVES);
         assert_eq!(moves & CORNERS, 0);
-        let ranked: Vec<_> = rank_by_mobility(board, moves, None)
+        let ranked: Vec<_> = rank_by_mobility(board, moves, None, false)
             .take(SHALLOW_ORDER_CANDIDATES)
             .map(|mv| mv.square)
             .collect();
@@ -2010,7 +2099,7 @@ mod tests {
 
     #[test]
     fn multi_probcut_extends_to_depth_eight_with_phase_margins() {
-        for (empties, floor, margin) in [(44, 4, 6), (32, 8, 8), (24, 12, 12)] {
+        for (empties, floor, margin) in [(44, 2, 3), (32, 4, 4), (24, 5, 5)] {
             assert_eq!(multi_probcut_margin(empties, 8, floor - 1), None);
             assert_eq!(multi_probcut_margin(empties, 8, floor), Some(margin));
         }
@@ -2027,9 +2116,10 @@ mod tests {
         let best = squares(board.moves()).next().unwrap();
         let depth = PROBCUT_MIN_DEPTH;
         let beta = -25;
-        let probe_beta = beta + probcut_margin(60, depth);
-        assert_eq!(probe_beta, beta + 7);
-        assert_eq!(probcut_margin(60, depth + 1), 8);
+        let probe_beta = beta + probcut_margin(Rule::Othello, 60, depth);
+        assert_eq!(probe_beta, beta + 3);
+        assert_eq!(probcut_margin(Rule::Othello, 60, depth + 1), 4);
+        assert_eq!(probcut_margin(Rule::Reversi, 60, depth), 7);
         let mut table = TranspositionTable::new(1).unwrap();
         let mut search = Search::<_> {
             rule: Rule::Othello,
@@ -2075,13 +2165,14 @@ mod tests {
         assert_eq!(search.negamax(position, depth - 1, 0, beta - 1, beta), None);
 
         let depth = MULTI_PROBCUT_MIN_DEPTH;
-        let beta = -8;
-        let threshold = beta + probcut_margin(60, depth);
-        let verify_beta = beta + probcut_verification_margin(60, depth);
+        *search.table = TranspositionTable::new(1).unwrap();
+        search.limits.nodes = None;
+        let verify_beta = search.negamax(probe_position, 2, 0, -INF, INF).unwrap();
+        let beta = verify_beta - probcut_verification_margin(Rule::Othello, 60, depth);
+        let threshold = beta + probcut_margin(Rule::Othello, 60, depth);
         search
             .table
             .store(probe_position, 4, verify_beta, best, Bound::Lower);
-        search.limits.nodes = None;
         search.nodes = 0;
         let first = search
             .negamax(probe_position, 2, 0, threshold - 1, threshold)
@@ -2122,12 +2213,13 @@ mod tests {
             Color::Black,
         )
         .unwrap();
-        let position = Position::new(board, Color::Black, Rule::Othello);
+        search.rule = Rule::Reversi;
+        let position = Position::new(board, Color::Black, search.rule);
         let probe_position = position.without_quiescence();
         search.limits.nodes = None;
         let empties = 64 - board.count();
-        let margin = probcut_margin(empties, depth);
-        let verify_margin = probcut_verification_margin(empties, depth);
+        let margin = probcut_margin(search.rule, empties, depth);
+        let verify_margin = probcut_verification_margin(search.rule, empties, depth);
         let shallow = search.negamax(probe_position, 2, 0, -INF, INF).unwrap();
         let beta = (model_score_in_discs(evaluate(board, board.moves())) - (margin + 1) / 2)
             .min(shallow - verify_margin);
@@ -2706,7 +2798,12 @@ mod tests {
                 },
                 &AtomicBool::new(false),
                 &mut TranspositionTable::new(1).unwrap(),
-                |info| final_result = Some(info),
+                |info| {
+                    if info.depth == PROBCUT_MIN_DEPTH {
+                        assert_eq!(info.selectivity, Selectivity::Unspecified);
+                    }
+                    final_result = Some(info);
+                },
             );
             (action.unwrap(), final_result.unwrap())
         };

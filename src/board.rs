@@ -4,7 +4,11 @@ use std::simd::{Simd, num::SimdUint, simd_swizzle};
 type Lanes = Simd<u64, 4>;
 
 const INNER_FILES: u64 = 0x7e7e_7e7e_7e7e_7e7e;
+const RAY_DIRECTIONS: [(i32, i32); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
 static RAYS: [[Lanes; 2]; 64] = rays();
+
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Board {
@@ -161,6 +165,16 @@ impl Board {
 
     #[inline]
     pub fn moves(self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F is available on this CPU and enabled by the OS.
+            return unsafe { avx512::moves(self) };
+        }
+        self.portable_moves()
+    }
+
+    #[inline]
+    fn portable_moves(self) -> u64 {
         let player = self.player;
         let opponent = self.opponent;
         (horizontal_moves(player, opponent)
@@ -196,11 +210,21 @@ impl Board {
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     #[inline]
     pub(crate) fn moves_both(self) -> (u64, u64) {
-        (self.moves(), self.passed().moves())
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F is available on this CPU and enabled by the OS.
+            return unsafe { avx512::moves_both(self) };
+        }
+        (self.portable_moves(), self.passed().portable_moves())
     }
 
     #[inline]
     pub fn has_moves(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F is available on this CPU and enabled by the OS.
+            return unsafe { avx512::moves(self) } != 0;
+        }
         let empty = !(self.player | self.opponent);
         horizontal_moves(self.player, self.opponent) & empty != 0
             || axis::<8>(self.player, self.opponent) & empty != 0
@@ -220,6 +244,11 @@ impl Board {
 
     #[inline]
     pub fn flips(self, square: Square) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512cd") {
+            // SAFETY: AVX-512F and AVX-512CD are available and enabled by the OS.
+            return unsafe { avx512::flips(self, square) };
+        }
         let reverse_player = self.player.reverse_bits();
         let reverse_opponent = self.opponent.reverse_bits();
         let player = Lanes::from_array([self.player, reverse_player, self.player, reverse_player]);
@@ -368,14 +397,13 @@ fn ray_fill(player: Lanes, opponent: Lanes, ray: Lanes) -> Lanes {
 }
 
 const fn rays() -> [[Lanes; 2]; 64] {
-    let directions = [(1, 0), (0, 1), (1, 1), (-1, 1)];
     let mut table = [[Lanes::splat(0); 2]; 64];
     let mut square = 0;
     while square < 64 {
         let mut masks = [[0; 4]; 2];
         let mut lane = 0;
         while lane < 4 {
-            let (df, dr) = directions[lane];
+            let (df, dr) = RAY_DIRECTIONS[lane];
             masks[lane / 2][2 * (lane % 2)] = ray(square, df, dr);
             masks[lane / 2][2 * (lane % 2) + 1] = ray(square, -df, -dr).reverse_bits();
             lane += 1;

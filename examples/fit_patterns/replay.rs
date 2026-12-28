@@ -9,9 +9,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const EARLY_XOT_MIN_EMPTIES: u32 = 45;
+const EARLY_XOT_MAX_EMPTIES: u32 = 52;
+
 struct Game {
     opening: Board,
     positions: Vec<(Board, Square)>,
+    early_positions: Vec<(Board, Square)>,
 }
 
 fn diagram(value: &str) -> Result<(Board, Color), Box<dyn Error>> {
@@ -28,7 +32,7 @@ fn diagram(value: &str) -> Result<(Board, Color), Box<dyn Error>> {
 }
 
 // FastOthello records the absolute opening and final board, then all actions between them.
-fn replay(line: &str, rng: &mut Rng) -> Result<Game, Box<dyn Error>> {
+fn replay(line: &str, rng: &mut Rng, early_xot: bool) -> Result<Game, Box<dyn Error>> {
     let mut fields = line.split('\t');
     let (opening, mut side) = diagram(fields.next().ok_or("missing opening")?)?;
     let end = diagram(fields.next().ok_or("missing final position")?)?;
@@ -37,6 +41,7 @@ fn replay(line: &str, rng: &mut Rng) -> Result<Game, Box<dyn Error>> {
         return Err("expected a 12-disc XOT game".into());
     }
     let mut board = opening;
+    let mut early_positions = Vec::new();
     let mut phases: [Vec<_>; MODEL_PHASES] = std::array::from_fn(|_| Vec::new());
     for token in transcript.split_whitespace() {
         let moves = board.moves();
@@ -51,8 +56,14 @@ fn replay(line: &str, rng: &mut Rng) -> Result<Game, Box<dyn Error>> {
                 return Err(format!("illegal move {token}").into());
             }
             let empties = 64 - board.count();
-            if (24..=44).contains(&empties) && !moves.is_power_of_two() {
-                phases[model_phase(empties - 1)].push((board, square));
+            if !moves.is_power_of_two() {
+                if (24..EARLY_XOT_MIN_EMPTIES).contains(&empties) {
+                    phases[model_phase(empties - 1)].push((board, square));
+                } else if early_xot
+                    && (EARLY_XOT_MIN_EMPTIES..=EARLY_XOT_MAX_EMPTIES).contains(&empties)
+                {
+                    early_positions.push((board, square));
+                }
             }
             board = board.play(square);
         }
@@ -75,19 +86,22 @@ fn replay(line: &str, rng: &mut Rng) -> Result<Game, Box<dyn Error>> {
     Ok(Game {
         opening: opening.canonical(),
         positions,
+        early_positions,
     })
 }
 
 pub(crate) enum ReplayMode {
     Standard,
+    EarlyXot,
     RankMoves,
 }
 
 pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error>> {
+    let early_xot = matches!(mode, ReplayMode::EarlyXot);
     let rank_moves = matches!(mode, ReplayMode::RankMoves);
     let [input, seed, threads, output, xot, depth] = args else {
         return Err(
-            "usage: fit_patterns [--joint-replay|--joint-replay-rank] GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
+            "usage: fit_patterns [--joint-replay|--joint-replay-xot|--joint-replay-rank] GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
         );
     };
     let (seed, threads, depth): (u64, usize, u8) =
@@ -99,7 +113,9 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
     let mut games = std::fs::read_to_string(input)?
         .lines()
         .enumerate()
-        .map(|(i, line)| replay(line, &mut rng).map_err(|err| format!("{input}:{}: {err}", i + 1)))
+        .map(|(i, line)| {
+            replay(line, &mut rng, early_xot).map_err(|err| format!("{input}:{}: {err}", i + 1))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let played_openings: BTreeSet<_> = games.iter().map(|game| game.opening).collect();
     if played_openings.len() < 10 {
@@ -130,6 +146,8 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
     });
     for game in &mut games {
         game.positions
+            .retain(|&(board, _)| seen.insert(board.canonical()));
+        game.early_positions
             .retain(|&(board, _)| seen.insert(board.canonical()));
     }
     let maps = feature_maps();
@@ -170,27 +188,34 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
                         let game = &games[i];
                         let partition = split(game.opening);
                         // Keep label searches for a game independent of other openings.
-                        let mut table = TranspositionTable::new(1).unwrap();
-                        let groups = game
-                            .positions
-                            .iter()
-                            .map(|&(board, played)| {
-                                squares(board.moves())
-                                    .map(|square| {
-                                        let child = board.play(square);
-                                        let target = label_move(
-                                            child,
-                                            depth + 2 * u8::from(partition == 0),
-                                            &mut table,
-                                        );
-                                        let mut sample = encode(child, target, maps);
-                                        sample.played = square == played;
-                                        sample
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect::<Vec<_>>();
-                        result.push((i, partition, groups));
+                        let label_positions = |positions: &[(Board, Square)]| {
+                            let mut table = TranspositionTable::new(1).unwrap();
+                            positions
+                                .iter()
+                                .map(|&(board, played)| {
+                                    squares(board.moves())
+                                        .map(|square| {
+                                            let child = board.play(square);
+                                            let target = label_move(
+                                                child,
+                                                depth + 2 * u8::from(partition == 0),
+                                                &mut table,
+                                            );
+                                            let mut sample = encode(child, target, maps);
+                                            sample.played = square == played;
+                                            sample
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let groups = label_positions(&game.positions);
+                        let early_groups = if early_xot {
+                            label_positions(&game.early_positions)
+                        } else {
+                            Vec::new()
+                        };
+                        result.push((i, partition, groups, early_groups));
                         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                         if n.is_multiple_of(50) || n == games.len() {
                             eprintln!("labeled {n}/{} games", games.len());
@@ -205,12 +230,14 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
             .flat_map(|worker| worker.join().unwrap())
             .collect::<Vec<_>>()
     });
-    labeled.sort_unstable_by_key(|(i, _, _)| *i);
+    labeled.sort_unstable_by_key(|(i, _, _, _)| *i);
     let mut partitions: [Vec<Vec<Sample>>; 3] = std::array::from_fn(|_| Vec::new());
-    for (_, partition, groups) in labeled {
+    let mut early_partitions: [Vec<Vec<Sample>>; 3] = std::array::from_fn(|_| Vec::new());
+    for (_, partition, groups, early_groups) in labeled {
         partitions[partition].extend(groups);
+        early_partitions[partition].extend(early_groups);
     }
-    let [test, validation, train] = partitions;
+    let [test, mut validation, mut train] = partitions;
     if test.is_empty() || validation.is_empty() || train.is_empty() {
         return Err("each partition needs at least one labeled position".into());
     }
@@ -224,6 +251,31 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
     let weights = fit(&train, &validation, &prior, BASE_FEATURES, seed, false);
     report("replay", &test, &weights, BASE_FEATURES);
     export(&output.join("replay"), &weights, &maps, false)?;
+    if early_xot {
+        let [early_test, mut early_validation, mut early_train] = early_partitions;
+        if early_test.is_empty() || early_validation.is_empty() || early_train.is_empty() {
+            return Err("each partition needs an early XOT position".into());
+        }
+        eprintln!(
+            "early XOT positions train={} validation={} test={}",
+            early_train.len(),
+            early_validation.len(),
+            early_test.len()
+        );
+        report("early-current", &early_test, &prior, BASE_FEATURES);
+        report("early-control", &early_test, &weights, BASE_FEATURES);
+        train.append(&mut early_train);
+        validation.append(&mut early_validation);
+        let mut candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, false);
+        // Share the control weights in phases that contain no early XOT labels.
+        let first = model_phase(EARLY_XOT_MIN_EMPTIES - 1);
+        let end = model_phase(EARLY_XOT_MAX_EMPTIES - 1) + 1;
+        candidate[..first].clone_from_slice(&weights[..first]);
+        candidate[end..].clone_from_slice(&weights[end..]);
+        report("early-candidate", &early_test, &candidate, BASE_FEATURES);
+        report("midgame-candidate", &test, &candidate, BASE_FEATURES);
+        export(&output.join("replay-xot"), &candidate, &maps, false)?;
+    }
     if rank_moves {
         let candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, true);
         report("replay-rank", &test, &candidate, BASE_FEATURES);
@@ -232,7 +284,7 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
     let mut config = std::fs::File::create(output.join("config.txt"))?;
     writeln!(
         config,
-        "input={input}\nseed={seed}\nthreads={threads}\nxot={xot}\ndepth={depth}\nrank_moves={rank_moves}"
+        "input={input}\nseed={seed}\nthreads={threads}\nxot={xot}\ndepth={depth}\nearly_xot={early_xot}\nrank_moves={rank_moves}"
     )?;
     Ok(())
 }
@@ -291,17 +343,23 @@ mod tests {
             color = color.other();
         }
         let end = absolute(board, color);
-        let game = replay(
-            &format!("{opening}\t{end}\t{}", moves.join(" ")),
-            &mut Rng(42),
-        )
-        .unwrap();
+        let transcript = format!("{opening}\t{end}\t{}", moves.join(" "));
+        let game = replay(&transcript, &mut Rng(42), false).unwrap();
+        let with_xot = replay(&transcript, &mut Rng(42), true).unwrap();
         assert!(!game.positions.is_empty());
-        assert!(replay(&format!("{opening}\t{end}\tpass"), &mut Rng(42)).is_err());
+        assert_eq!(game.positions, with_xot.positions);
+        assert!(game.early_positions.is_empty());
+        assert!(!with_xot.early_positions.is_empty());
+        for (board, square) in with_xot.early_positions {
+            assert!((45..=52).contains(&(64 - board.count())));
+            assert_ne!(board.moves() & square.bit(), 0);
+        }
+        assert!(replay(&format!("{opening}\t{end}\tpass"), &mut Rng(42), true).is_err());
         assert!(
             replay(
                 &format!("{opening}\t{opening}\t{}", moves.join(" ")),
-                &mut Rng(42)
+                &mut Rng(42),
+                true,
             )
             .is_err()
         );

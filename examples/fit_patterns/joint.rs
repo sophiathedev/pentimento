@@ -156,12 +156,49 @@ fn predict(sample: &Sample, weights: &[i8], features: usize) -> i32 {
             .sum::<i32>()
 }
 
+// Keep the disc-score fit and add a capped penalty for inversions among close moves.
+fn fit_rank_pairs(group: &[Sample], weights: &mut [f32], features: usize, step: f32, target: i16) {
+    let estimate = |sample: &Sample, weights: &[f32]| {
+        sample.fixed as f32
+            + sample.features[..features]
+                .iter()
+                .map(|&id| weights[id.unsigned_abs() as usize] * id.signum() as f32)
+                .sum::<f32>()
+    };
+    let Some(best) = group
+        .iter()
+        .filter(|sample| !sample.terminal && sample.target == target)
+        .min_by(|a, b| estimate(a, weights).total_cmp(&estimate(b, weights)))
+    else {
+        return;
+    };
+    let rivals: Vec<_> = group
+        .iter()
+        .filter(|sample| {
+            !sample.terminal && (2 * DISC_UNIT..=8 * DISC_UNIT).contains(&(sample.target - target))
+        })
+        .collect();
+    let step = step * 0.35 / rivals.len().max(1) as f32;
+    for rival in rivals {
+        let gap = estimate(rival, weights) - estimate(best, weights);
+        let margin = f32::from((rival.target - target).min(3 * DISC_UNIT));
+        let adjustment = step * (margin - gap).clamp(0.0, 96.0);
+        for &id in &best.features[..features] {
+            weights[id.unsigned_abs() as usize] -= adjustment * id.signum() as f32;
+        }
+        for &id in &rival.features[..features] {
+            weights[id.unsigned_abs() as usize] += adjustment * id.signum() as f32;
+        }
+    }
+}
+
 fn fit(
     train: &[Vec<Sample>],
     validation: &[Vec<Sample>],
     prior: &[Vec<i8>],
     features: usize,
     seed: u64,
+    rank_moves: bool,
 ) -> Vec<Vec<i8>> {
     let mut weights: Vec<Vec<f32>> = prior
         .iter()
@@ -200,6 +237,9 @@ fn fit(
                     let deviation = weights[index] - f32::from(prior[sample.phase][index]);
                     weights[index] += step * (delta * id.signum() as f32 - 0.08 * deviation);
                 }
+            }
+            if rank_moves {
+                fit_rank_pairs(group, &mut weights[group[0].phase], features, step, best);
             }
         }
     }
@@ -406,7 +446,7 @@ pub(super) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
     report("baseline", &test, &prior, BASE_FEATURES);
     for (name, features) in [("joint", BASE_FEATURES), ("edw10", FEATURES)] {
-        let weights = fit(&train, &validation, &prior, features, seed);
+        let weights = fit(&train, &validation, &prior, features, seed, false);
         report(name, &test, &weights, features);
         export(&output.join(name), &weights, &maps, features == FEATURES)?;
     }
@@ -421,6 +461,31 @@ pub(super) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_loss_moves_a_reversed_pair_toward_teacher_order() {
+        let sample = |id, target| {
+            let mut features = [0; FEATURES];
+            features[0] = id;
+            Sample {
+                features,
+                phase: 0,
+                fixed: 0,
+                target,
+                terminal: false,
+                played: false,
+            }
+        };
+        let group = [
+            sample(1, 0),
+            sample(2, 2 * DISC_UNIT),
+            sample(3, 12 * DISC_UNIT),
+        ];
+        let mut weights = [0.0, 4.0, -4.0, 0.0];
+        fit_rank_pairs(&group, &mut weights, 1, 1.0, 0);
+        assert!(weights[1] < 4.0 && weights[2] > -4.0);
+        assert_eq!(weights[3], 0.0);
+    }
     use pentimento::eval::evaluate;
 
     #[test]

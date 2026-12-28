@@ -2,6 +2,7 @@
 //! cargo run --release --example fit_patterns -- [--edge-x | --corner-2x5 | --inner-line | --third-line] GAMES SEED THREADS OUTPUT [XOT DEPTH]
 //! cargo run --release --example fit_patterns -- --joint GAMES SEED THREADS OUTPUT_DIR XOT DEPTH
 //! cargo run --release --example fit_patterns -- --joint-replay GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH
+//! Use --joint-replay-rank to compare point fitting with an auxiliary move-ranking loss.
 //! Replay rows contain the opening diagram and side, the final diagram and side, and the
 //! space-separated moves. Separate those three fields with tabs.
 
@@ -488,7 +489,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         return joint::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "--joint-replay") {
-        return joint::replay::run(&args[1..]);
+        return joint::replay::run(&args[1..], joint::replay::ReplayMode::Standard);
+    }
+    if args.first().is_some_and(|arg| arg == "--joint-replay-rank") {
+        return joint::replay::run(&args[1..], joint::replay::ReplayMode::RankMoves);
     }
     let (family, args) = match args.first().map(String::as_str) {
         Some("--edge-x") => (Family::EdgeX, &args[1..]),

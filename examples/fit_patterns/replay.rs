@@ -78,10 +78,16 @@ fn replay(line: &str, rng: &mut Rng) -> Result<Game, Box<dyn Error>> {
     })
 }
 
-pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+pub(crate) enum ReplayMode {
+    Standard,
+    RankMoves,
+}
+
+pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error>> {
+    let rank_moves = matches!(mode, ReplayMode::RankMoves);
     let [input, seed, threads, output, xot, depth] = args else {
         return Err(
-            "usage: fit_patterns --joint-replay GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
+            "usage: fit_patterns [--joint-replay|--joint-replay-rank] GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
         );
     };
     let (seed, threads, depth): (u64, usize, u8) =
@@ -215,13 +221,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         test.len()
     );
     report("baseline", &test, &prior, BASE_FEATURES);
-    let weights = fit(&train, &validation, &prior, BASE_FEATURES, seed);
+    let weights = fit(&train, &validation, &prior, BASE_FEATURES, seed, false);
     report("replay", &test, &weights, BASE_FEATURES);
     export(&output.join("replay"), &weights, &maps, false)?;
+    if rank_moves {
+        let candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, true);
+        report("replay-rank", &test, &candidate, BASE_FEATURES);
+        export(&output.join("replay-rank"), &candidate, &maps, false)?;
+    }
     let mut config = std::fs::File::create(output.join("config.txt"))?;
     writeln!(
         config,
-        "input={input}\nseed={seed}\nthreads={threads}\nxot={xot}\ndepth={depth}"
+        "input={input}\nseed={seed}\nthreads={threads}\nxot={xot}\ndepth={depth}\nrank_moves={rank_moves}"
     )?;
     Ok(())
 }

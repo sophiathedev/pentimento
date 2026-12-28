@@ -8,9 +8,10 @@ Usage: ${0##*/} <baseline-commit> [options]
   --depth N | --nodes N | --movetime MS | --tc BASE+INC
                            Search limit (--tc in ms, default: Fischer 8+0.1 s)
   --games N                Maximum even game count (default: 200)
+  --protocol nboard|uci    Protocol for both engines (default: NBoard 2)
   --threads N              Concurrent match workers (default: 1)
   --hash MIB               Hash per engine (default: 0, use engine defaults)
-  --engine-threads N       Threads per engine, when supported
+  --engine-threads N       Threads per engine
   --evalfile PATH          Candidate EvalFile (alias: --candidate-evalfile)
   --baseline-evalfile PATH Baseline EvalFile
   --openings PATH          Opening suite (default: XOT large, 10784 positions with 12 discs)
@@ -23,6 +24,7 @@ Usage: ${0##*/} <baseline-commit> [options]
 Environment defaults: DEPTH, NODES, MOVETIME, TC, GAMES (or ROUNDS),
 THREADS (or CONCURRENCY), HASH, ENGINE_THREADS, EVALFILE (or CANDIDATE_EVALFILE),
 BASELINE_EVALFILE, OPENINGS, FASTOTHELLO. CLI options override these defaults.
+Node limits, move time, EvalFile and custom engine options default to UCI.
 TC uses seconds with up to three decimal places, e.g. TC=8+0.08.
 Use --games 21568 to give SPRT enough games for every XOT pair.
 EOF
@@ -64,7 +66,9 @@ openings=${OPENINGS:-}
 opening_seed=
 limit_flag=
 limit_value=
-match_options=(--candidate-protocol uci --baseline-protocol uci --rule othello)
+protocol=
+uci_options=false
+match_options=(--rule othello)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -87,6 +91,7 @@ while [[ $# -gt 0 ]]; do
             limit_value=$value
             ;;
         --games) games=$value ;;
+        --protocol) protocol=$value ;;
         --threads) threads=$value ;;
         --hash) hash_mib=$value ;;
         --engine-threads) engine_threads=$value ;;
@@ -97,7 +102,11 @@ while [[ $# -gt 0 ]]; do
             [[ -n $value ]] || fail 'Missing opening seed'
             opening_seed=$value
             ;;
-        --elo0|--elo1|--alpha|--beta|--draw-rate|--timeout|--max-plies|--candidate-options|--baseline-options)
+        --candidate-options|--baseline-options)
+            uci_options=true
+            match_options+=("$option" "$value")
+            ;;
+        --elo0|--elo1|--alpha|--beta|--draw-rate|--timeout|--max-plies)
             match_options+=("$option" "$value")
             ;;
         *) fail "Unknown option: $option" ;;
@@ -122,6 +131,22 @@ if [[ -z $limit_flag ]]; then
         fi
     fi
 fi
+
+if [[ $limit_flag == --nodes || $limit_flag == --movetime ||
+      -n $candidate_evalfile || -n $baseline_evalfile || $uci_options == true ]]; then
+    [[ ${protocol:-uci} == uci ]] || fail 'This search limit or engine option requires --protocol uci.'
+    protocol=uci
+fi
+protocol=${protocol:-nboard}
+case "$protocol" in
+    nboard)
+        if [[ $hash_mib != 0 ]]; then export PENTIMENTO_HASH_MIB="$hash_mib"; fi
+        if [[ -n $engine_threads ]]; then export PENTIMENTO_THREADS="$engine_threads"; fi
+        ;;
+    uci) ;;
+    *) fail '--protocol must be nboard or uci.' ;;
+esac
+match_options+=(--candidate-protocol "$protocol" --baseline-protocol "$protocol")
 
 for path in "$openings" "$candidate_evalfile" "$baseline_evalfile"; do
     [[ -z $path || -f $path ]] || fail "File not found: $path"
@@ -197,7 +222,7 @@ if [[ -n $baseline_evalfile ]]; then
     require_evalfile_option "$baseline_bin" Baseline
     match_options+=(--baseline-evalfile "$baseline_evalfile")
 fi
-if [[ -n $engine_threads ]]; then
+if [[ $protocol == uci && -n $engine_threads ]]; then
     match_options+=(--engine-threads "$engine_threads")
 fi
 exec "$fastothello" sprt \

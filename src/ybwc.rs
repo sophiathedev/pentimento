@@ -58,7 +58,7 @@ fn search_with_threads_inner<const OPENING_CUTOFFS: bool>(
     iterative_deepening(
         Position::new(board, side, rule),
         Search::<_, OPENING_CUTOFFS>::new(rule, limits, stop, table),
-        |search, root, effort| split_root(search, root, effort, threads),
+        |search, root, stats| split_root(search, root, stats, threads),
         report,
     )
 }
@@ -75,6 +75,7 @@ struct Sibling {
     square: Square,
     nodes: u64,
     score: Option<i32>,
+    alpha: i32,
     pv: Option<Vec<Action>>,
 }
 
@@ -89,11 +90,11 @@ struct Work {
 fn split_root<const OPENING_CUTOFFS: bool>(
     search: &mut Search<'_, TranspositionTable, OPENING_CUTOFFS>,
     root: Root,
-    effort: &mut [u64; 64],
+    stats: &mut RootStats,
     threads: usize,
 ) -> Option<(i32, Action)> {
     if root.depth < MIN_SPLIT_DEPTH || root.moves.count_ones() < 3 {
-        return search.root(root, effort);
+        return search.root(root, stats);
     }
     search.visit()?;
     search.pv[0].clear();
@@ -104,11 +105,17 @@ fn split_root<const OPENING_CUTOFFS: bool>(
         root.previous,
         root.depth,
         &search.root_effort,
+        search.root_contenders(root),
     );
     let first = ordered.next().unwrap();
     let before = search.nodes;
     let first_score = search.root_move(root, first, 0, alpha)?.unwrap();
-    effort[first.square.index()] += search.nodes - before;
+    stats.record(
+        first.square,
+        search.nodes - before,
+        Some(first_score),
+        alpha,
+    );
     if first_score >= beta {
         return Some((first_score, Action::Play(first.square)));
     }
@@ -186,7 +193,7 @@ fn split_root<const OPENING_CUTOFFS: bool>(
     let mut skipped = false;
     let mut cutoff = None;
     for sibling in &work.siblings {
-        effort[sibling.square.index()] += sibling.nodes;
+        stats.record(sibling.square, sibling.nodes, sibling.score, sibling.alpha);
         match sibling.score {
             None => skipped = true,
             Some(value) if value >= beta => {
@@ -271,6 +278,7 @@ fn search_siblings<T: SearchTable, const OPENING_CUTOFFS: bool>(
             square: mv.square,
             nodes: search.nodes - before,
             score,
+            alpha,
             pv,
         });
     }
@@ -372,12 +380,12 @@ mod tests {
         let max_nodes = serial.nodes + 8;
         let mut parallel = Search::<_>::new(Rule::Othello, limits(), &stop, &mut table);
         parallel.limits.nodes = Some(max_nodes);
-        let mut effort = [0; 64];
+        let mut stats = RootStats::new();
         assert_eq!(
-            split_root(&mut parallel, root, &mut effort, DEFAULT_THREADS),
+            split_root(&mut parallel, root, &mut stats, DEFAULT_THREADS),
             None
         );
-        assert!(effort[previous.index()] > 0);
+        assert!(stats.effort[previous.index()] > 0);
         assert_eq!(parallel.nodes, max_nodes);
     }
 }

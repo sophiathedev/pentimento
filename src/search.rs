@@ -37,6 +37,7 @@ const DEEP_LMR_MARGIN: i32 = 4;
 const ROOT_LMR_MIN_DEPTH: u8 = 10;
 const ROOT_LMR_FIRST_MOVE: usize = 3;
 const ROOT_LMR_MARGIN: i32 = 2;
+const ROOT_CONTENDER_GAP: i32 = 3;
 const PV_LMR_MIN_DEPTH: u8 = 6;
 const PV_LMR_FIRST_MOVE: usize = 7;
 const PV_LMR_MARGIN: i32 = 4;
@@ -172,13 +173,46 @@ struct Root {
     window: [i32; 2],
 }
 
+struct RootStats {
+    effort: [u64; 64],
+    scores: [Option<i32>; 64],
+}
+
+impl RootStats {
+    fn new() -> Self {
+        Self {
+            effort: [0; 64],
+            scores: [None; 64],
+        }
+    }
+
+    fn record(&mut self, square: Square, nodes: u64, value: Option<i32>, alpha: i32) {
+        let index = square.index();
+        self.effort[index] += nodes;
+        // A result at the scout boundary may only have echoed alpha.
+        self.scores[index] = value.filter(|&value| value != alpha);
+    }
+
+    fn close_moves(&self, moves: u64, best: i32) -> u64 {
+        if best.abs() >= TERMINAL_UNIT {
+            return 0;
+        }
+        squares(moves & !CORNERS)
+            .filter(|square| {
+                self.scores[square.index()]
+                    .is_some_and(|value| (1..=ROOT_CONTENDER_GAP).contains(&(best - value)))
+            })
+            .fold(0, |mask, square| mask | square.bit())
+    }
+}
+
 fn iterative_deepening<'a, const OPENING_CUTOFFS: bool>(
     root: Position,
     mut search: Search<'a, TranspositionTable, OPENING_CUTOFFS>,
     mut search_root: impl FnMut(
         &mut Search<'a, TranspositionTable, OPENING_CUTOFFS>,
         Root,
-        &mut [u64; 64],
+        &mut RootStats,
     ) -> Option<(i32, Action)>,
     mut report: impl FnMut(Iteration),
 ) -> Option<Action> {
@@ -356,6 +390,7 @@ struct Search<'a, T = TranspositionTable, const OPENING_CUTOFFS: bool = false> {
     nodes: u64,
     seldepth: usize,
     root_effort: [u64; 64],
+    root_contenders: [u64; 2],
     partial_root: Option<(i32, Action)>,
     continuation: ContinuationHistory,
     cutoff_history: [CutoffHistory; 2],
@@ -477,6 +512,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            root_contenders: [0; 2],
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
@@ -581,15 +617,16 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         depth: u8,
         mut preferred: Action,
         mut window: [i32; 2],
-        mut search_root: impl FnMut(&mut Self, Root, &mut [u64; 64]) -> Option<(i32, Action)>,
+        mut search_root: impl FnMut(&mut Self, Root, &mut RootStats) -> Option<(i32, Action)>,
     ) -> Option<(i32, Action)> {
         self.seldepth = 0;
         let incumbent = preferred;
-        let mut effort = [0; 64];
+        let mut stats = RootStats::new();
         let mut margin = (window[1] - window[0]) / 2;
 
         loop {
             self.partial_root = None;
+            stats.scores.fill(None);
             let [alpha, beta] = window;
             let result = match preferred {
                 Action::Play(previous) => search_root(
@@ -601,7 +638,7 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
                         previous,
                         window,
                     },
-                    &mut effort,
+                    &mut stats,
                 ),
                 Action::Pass => self
                     .negamax(position, depth, 0, alpha, beta)
@@ -619,7 +656,8 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
                 window[1] = (score + margin).min(INF);
                 preferred = action;
             } else {
-                self.root_effort = effort;
+                self.root_effort = stats.effort;
+                self.root_contenders[usize::from(depth & 1)] = stats.close_moves(moves, score);
                 return Some((score, action));
             }
             self.partial_root = None;
@@ -630,7 +668,18 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         }
     }
 
-    fn root(&mut self, root: Root, effort: &mut [u64; 64]) -> Option<(i32, Action)> {
+    fn root_contenders(&self, root: Root) -> u64 {
+        if self.rule == Rule::Othello
+            && root.depth >= ROOT_LMR_MIN_DEPTH
+            && u32::from(root.depth) < 64 - root.position.board.count()
+        {
+            self.root_contenders[usize::from(root.depth & 1)]
+        } else {
+            0
+        }
+    }
+
+    fn root(&mut self, root: Root, stats: &mut RootStats) -> Option<(i32, Action)> {
         self.visit()?;
         self.pv[0].clear();
         let Root {
@@ -644,13 +693,20 @@ impl<'a, T: SearchTable, const OPENING_CUTOFFS: bool> Search<'a, T, OPENING_CUTO
         let mut score = -INF;
         let mut best = previous;
         let mut skipped = false;
-        for (index, mv) in
-            root_order(position.board, moves, previous, depth, &self.root_effort).enumerate()
+        for (index, mv) in root_order(
+            position.board,
+            moves,
+            previous,
+            depth,
+            &self.root_effort,
+            self.root_contenders(root),
+        )
+        .enumerate()
         {
             let square = mv.square;
             let before = self.nodes;
             let value = self.root_move(root, mv, index, alpha)?;
-            effort[square.index()] += self.nodes - before;
+            stats.record(square, self.nodes - before, value, alpha);
             let Some(value) = value else {
                 skipped = true;
                 continue;
@@ -1393,6 +1449,7 @@ fn root_order(
     previous: Square,
     depth: u8,
     effort: &[u64; 64],
+    contenders: u64,
 ) -> impl Iterator<Item = OrderedMove> + use<> {
     let first = moves & previous.bit();
     let corners = moves & CORNERS & !first;
@@ -1409,6 +1466,16 @@ fn root_order(
             }
         }
         ranked[..count].sort_unstable();
+    }
+    let slots = ROOT_LMR_FIRST_MOVE.saturating_sub((first | corners).count_ones() as usize);
+    if contenders != 0 && slots > 0 && slots < count {
+        let is_contender = |&(_, index): &(Reverse<u64>, usize)| contenders & (1 << index) != 0;
+        if !ranked[..slots].iter().any(is_contender)
+            && let Some(offset) = ranked[slots..count].iter().position(is_contender)
+        {
+            // Give at most one contender the last unreduced slot.
+            ranked[slots - 1..=slots + offset].rotate_right(1);
+        }
     }
     squares(first)
         .chain(squares(corners))
@@ -1549,6 +1616,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            root_contenders: [0; 2],
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
@@ -1677,12 +1745,47 @@ mod tests {
         let late = *initial.last().unwrap();
         assert_eq!(late.bit() & CORNERS, 0);
         effort[late.index()] = 1_000;
-        let ranked: Vec<_> = root_order(board, moves, previous, depth, &effort)
+        let ranked: Vec<_> = root_order(board, moves, previous, depth, &effort, 0)
             .map(|mv| mv.square)
             .collect();
         let prefix = 1 + (moves & CORNERS).count_ones() as usize;
         assert_eq!(ranked[..prefix], initial[..prefix]);
         assert_eq!(ranked[prefix], late);
+    }
+
+    #[test]
+    fn root_promotes_one_close_move_into_the_last_unreduced_slot() {
+        let board = Board::from_diagram(
+            "----------XXO---OOOOO---OOOXO---OOOXOOO-OOXXXO--O-OOXX---OOO-XX-",
+            Color::Black,
+        )
+        .unwrap()
+        .play(Square::parse("b2").unwrap());
+        let moves = board.moves();
+        let previous = Square::parse("e8").unwrap();
+        let mut stats = RootStats::new();
+        for square in squares(moves) {
+            stats.record(square, 1, None, 5);
+        }
+        let order = |stats: &RootStats, contenders| {
+            root_order(board, moves, previous, 10, &stats.effort, contenders)
+                .map(|mv| mv.square)
+                .collect::<Vec<_>>()
+        };
+        let original = order(&stats, 0);
+        let promoted = original[ROOT_LMR_FIRST_MOVE];
+        let boundary = original[ROOT_LMR_FIRST_MOVE + 1];
+        stats.record(promoted, 0, Some(3), 5);
+        stats.record(boundary, 0, Some(5), 5);
+        let mask = stats.close_moves(moves, 6);
+        assert_eq!(mask, promoted.bit());
+        let changed = order(&stats, mask);
+        let slot = ROOT_LMR_FIRST_MOVE - 1;
+        assert_eq!(changed[..slot], original[..slot]);
+        assert_eq!(changed[slot], promoted);
+        assert_eq!(changed[slot + 1], original[slot]);
+        assert_eq!(changed[slot + 2..], original[slot + 2..]);
+        assert_eq!(stats.close_moves(moves, TERMINAL_UNIT), 0);
     }
 
     #[test]
@@ -1919,6 +2022,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            root_contenders: [0; 2],
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
@@ -1989,6 +2093,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            root_contenders: [0; 2],
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
@@ -2078,6 +2183,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                root_contenders: [0; 2],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
@@ -2139,6 +2245,7 @@ mod tests {
             nodes: 0,
             seldepth: 0,
             root_effort: [0; 64],
+            root_contenders: [0; 2],
             partial_root: None,
             continuation: ContinuationHistory::new(),
             cutoff_history: [CutoffHistory::new(); 2],
@@ -2634,6 +2741,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                root_contenders: [0; 2],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
@@ -2718,6 +2826,7 @@ mod tests {
                 nodes: 0,
                 seldepth: 0,
                 root_effort: [0; 64],
+                root_contenders: [0; 2],
                 partial_root: None,
                 continuation: ContinuationHistory::new(),
                 cutoff_history: [CutoffHistory::new(); 2],
@@ -2735,7 +2844,7 @@ mod tests {
                         previous: square,
                         window,
                     },
-                    &mut [0; 64],
+                    &mut RootStats::new(),
                 )
                 .unwrap();
             assert!(if guess < expected {

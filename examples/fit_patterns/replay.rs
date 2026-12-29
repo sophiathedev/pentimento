@@ -9,8 +9,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "deep_labels.rs"]
+mod deep_labels;
+use deep_labels::{DeepLabels, MAX_LABEL_DEPTH};
+
 const EARLY_XOT_MIN_EMPTIES: u32 = 45;
 const EARLY_XOT_MAX_EMPTIES: u32 = 52;
+const PHASE_SMOOTHING: f32 = 0.075;
 
 struct Game {
     opening: Board,
@@ -94,21 +99,25 @@ pub(crate) enum ReplayMode {
     Standard,
     EarlyXot,
     RankMoves,
+    SmoothPhases,
 }
 
 pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error>> {
     let early_xot = matches!(mode, ReplayMode::EarlyXot);
-    let rank_moves = matches!(mode, ReplayMode::RankMoves);
+    let smooth_phases = matches!(mode, ReplayMode::SmoothPhases);
+    let rank_moves = matches!(mode, ReplayMode::RankMoves) || smooth_phases;
     let [input, seed, threads, output, xot, depth] = args else {
         return Err(
-            "usage: fit_patterns [--joint-replay|--joint-replay-xot|--joint-replay-rank] GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
+            "usage: fit_patterns [--joint-replay|--joint-replay-xot|--joint-replay-rank|--joint-replay-smooth] GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH".into(),
         );
     };
     let (seed, threads, depth): (u64, usize, u8) =
         (seed.parse()?, threads.parse()?, depth.parse()?);
-    if threads == 0 || !(2..=14).contains(&depth) {
-        return Err("require positive THREADS and DEPTH between 2 and 14".into());
+    if threads == 0 || !(2..=MAX_LABEL_DEPTH).contains(&depth) {
+        return Err("require positive THREADS and DEPTH between 2 and 24".into());
     }
+    let fixed_depth = depth >= 18;
+    let test_depth = if fixed_depth { depth } else { depth + 2 };
     let mut rng = Rng(seed);
     let mut games = std::fs::read_to_string(input)?
         .lines()
@@ -171,47 +180,68 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
     }
     std::fs::create_dir_all(output)?;
     std::fs::write(output.join("sprt-openings.txt"), unseen)?;
+    let deep = if fixed_depth {
+        let labels = games
+            .iter()
+            .flat_map(|game| game.positions.iter().chain(&game.early_positions))
+            .map(|(board, _)| board.moves().count_ones() as usize)
+            .sum();
+        Some(DeepLabels::open(output, labels, depth)?)
+    } else {
+        None
+    };
     eprintln!(
-        "games={} openings(test/validation/train)={visits:?} positions={} depth={depth}/{}",
+        "games={} openings(test/validation/train)={visits:?} positions={} depth={depth}/{test_depth}",
         games.len(),
-        seen.len(),
-        depth + 2
+        seen.len()
     );
     let done = AtomicUsize::new(0);
-    let mut labeled = std::thread::scope(|scope| {
+    let next_game = AtomicUsize::new(0);
+    let results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads.min(games.len()))
             .map(|worker| {
-                let (games, maps, done) = (&games, &maps, &done);
+                let (games, maps, done, next_game, deep) =
+                    (&games, &maps, &done, &next_game, &deep);
                 scope.spawn(move || {
                     let mut result = Vec::new();
-                    for i in (worker..games.len()).step_by(threads) {
+                    let mut standard = (worker..games.len()).step_by(threads);
+                    let indices = std::iter::from_fn(|| {
+                        if deep.is_some() {
+                            let i = next_game.fetch_add(1, Ordering::Relaxed);
+                            (i < games.len()).then_some(i)
+                        } else {
+                            standard.next()
+                        }
+                    });
+                    for i in indices {
                         let game = &games[i];
                         let partition = split(game.opening);
                         // Keep label searches for a game independent of other openings.
-                        let label_positions = |positions: &[(Board, Square)]| {
-                            let mut table = TranspositionTable::new(1).unwrap();
-                            positions
-                                .iter()
-                                .map(|&(board, played)| {
-                                    squares(board.moves())
-                                        .map(|square| {
-                                            let child = board.play(square);
-                                            let target = label_move(
-                                                child,
-                                                depth + 2 * u8::from(partition == 0),
-                                                &mut table,
-                                            );
-                                            let mut sample = encode(child, target, maps);
-                                            sample.played = square == played;
-                                            sample
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                                .collect::<Vec<_>>()
-                        };
-                        let groups = label_positions(&game.positions);
+                        let label_positions =
+                            |positions: &[(Board, Square)]| -> std::io::Result<Vec<Vec<Sample>>> {
+                                let mut table = TranspositionTable::new(1).unwrap();
+                                let depth = if partition == 0 { test_depth } else { depth };
+                                positions
+                                    .iter()
+                                    .map(|&(board, played)| {
+                                        squares(board.moves())
+                                            .map(|square| {
+                                                let child = board.play(square);
+                                                let target = match deep {
+                                                    Some(labels) => labels.label(child)?,
+                                                    None => label_move(child, depth, &mut table),
+                                                };
+                                                let mut sample = encode(child, target, maps);
+                                                sample.played = square == played;
+                                                Ok(sample)
+                                            })
+                                            .collect()
+                                    })
+                                    .collect()
+                            };
+                        let groups = label_positions(&game.positions)?;
                         let early_groups = if early_xot {
-                            label_positions(&game.early_positions)
+                            label_positions(&game.early_positions)?
                         } else {
                             Vec::new()
                         };
@@ -221,15 +251,16 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
                             eprintln!("labeled {n}/{} games", games.len());
                         }
                     }
-                    result
+                    Ok(result)
                 })
             })
             .collect();
         workers
             .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect::<Vec<_>>()
+            .map(|worker| worker.join().unwrap())
+            .collect::<std::io::Result<Vec<_>>>()
     });
+    let mut labeled: Vec<_> = results?.into_iter().flatten().collect();
     labeled.sort_unstable_by_key(|(i, _, _, _)| *i);
     let mut partitions: [Vec<Vec<Sample>>; 3] = std::array::from_fn(|_| Vec::new());
     let mut early_partitions: [Vec<Vec<Sample>>; 3] = std::array::from_fn(|_| Vec::new());
@@ -248,7 +279,7 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
         test.len()
     );
     report("baseline", &test, &prior, BASE_FEATURES);
-    let weights = fit(&train, &validation, &prior, BASE_FEATURES, seed, false);
+    let weights = fit(&train, &validation, &prior, BASE_FEATURES, seed, false, 0.0);
     report("replay", &test, &weights, BASE_FEATURES);
     export(&output.join("replay"), &weights, &maps, false)?;
     if early_xot {
@@ -266,7 +297,7 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
         report("early-control", &early_test, &weights, BASE_FEATURES);
         train.append(&mut early_train);
         validation.append(&mut early_validation);
-        let mut candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, false);
+        let mut candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, false, 0.0);
         // Share the control weights in phases that contain no early XOT labels.
         let first = model_phase(EARLY_XOT_MIN_EMPTIES - 1);
         let end = model_phase(EARLY_XOT_MAX_EMPTIES - 1) + 1;
@@ -277,15 +308,35 @@ pub(crate) fn run(args: &[String], mode: ReplayMode) -> Result<(), Box<dyn Error
         export(&output.join("replay-xot"), &candidate, &maps, false)?;
     }
     if rank_moves {
-        let candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, true);
+        let candidate = fit(&train, &validation, &prior, BASE_FEATURES, seed, true, 0.0);
         report("replay-rank", &test, &candidate, BASE_FEATURES);
         export(&output.join("replay-rank"), &candidate, &maps, false)?;
+    }
+    let phase_smoothing = if smooth_phases { PHASE_SMOOTHING } else { 0.0 };
+    if smooth_phases {
+        let candidate = fit(
+            &train,
+            &validation,
+            &prior,
+            BASE_FEATURES,
+            seed,
+            true,
+            phase_smoothing,
+        );
+        report("replay-smooth", &test, &candidate, BASE_FEATURES);
+        export(&output.join("replay-smooth"), &candidate, &maps, false)?;
     }
     let mut config = std::fs::File::create(output.join("config.txt"))?;
     writeln!(
         config,
         "input={input}\nseed={seed}\nthreads={threads}\nxot={xot}\ndepth={depth}\nearly_xot={early_xot}\nrank_moves={rank_moves}"
     )?;
+    if smooth_phases {
+        writeln!(config, "phase_smoothing={phase_smoothing}")?;
+    }
+    if deep.is_some() {
+        writeln!(config, "test_depth={test_depth}")?;
+    }
     Ok(())
 }
 

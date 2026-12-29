@@ -4,6 +4,7 @@
 //! cargo run --release --example fit_patterns -- --joint-replay GAMES_TSV SEED THREADS OUTPUT_DIR XOT DEPTH
 //! Use --joint-replay-xot in place of --joint-replay to compare a refit with early XOT labels.
 //! Use --joint-replay-rank to compare point fitting with an auxiliary move-ranking loss.
+//! Use --joint-replay-smooth to compare replay rank fits with and without phase regularization.
 //! Replay rows contain the opening diagram and side, the final diagram and side, and the
 //! space-separated moves. Separate those three fields with tabs.
 
@@ -497,6 +498,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if args.first().is_some_and(|arg| arg == "--joint-replay-rank") {
         return joint::replay::run(&args[1..], joint::replay::ReplayMode::RankMoves);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--joint-replay-smooth")
+    {
+        return joint::replay::run(&args[1..], joint::replay::ReplayMode::SmoothPhases);
     }
     let (family, args) = match args.first().map(String::as_str) {
         Some("--edge-x") => (Family::EdgeX, &args[1..]),

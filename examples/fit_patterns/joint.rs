@@ -199,6 +199,7 @@ fn fit(
     features: usize,
     seed: u64,
     rank_moves: bool,
+    phase_smoothing: f32,
 ) -> Vec<Vec<i8>> {
     let mut weights: Vec<Vec<f32>> = prior
         .iter()
@@ -206,11 +207,29 @@ fn fit(
         .collect();
     let mut order: Vec<_> = train.iter().collect();
     let mut rng = Rng(seed);
+    let shared = if phase_smoothing > 0.0 {
+        let mut seen = vec![vec![false; prior[0].len()]; prior.len()];
+        for sample in train.iter().flatten().filter(|sample| !sample.terminal) {
+            for &id in &sample.features[..features] {
+                seen[sample.phase][id.unsigned_abs() as usize] = true;
+            }
+        }
+        seen.windows(2)
+            .map(|phases| {
+                (1..prior[0].len())
+                    .filter(|&id| phases[0][id] && phases[1][id])
+                    .collect()
+            })
+            .collect::<Vec<Vec<usize>>>()
+    } else {
+        Vec::new()
+    };
     for epoch in 0..EPOCHS {
         for i in (1..order.len()).rev() {
             order.swap(i, rng.next() as usize % (i + 1));
         }
-        let step = 0.018 / (1.0 + epoch as f32 * 0.18);
+        let decay = 1.0 + epoch as f32 * 0.18;
+        let step = 0.018 / decay;
         for group in &order {
             let best = group.iter().map(|sample| sample.target).min().unwrap();
             let mistake = group
@@ -241,6 +260,9 @@ fn fit(
             if rank_moves {
                 fit_rank_pairs(group, &mut weights[group[0].phase], features, step, best);
             }
+        }
+        if !shared.is_empty() {
+            smooth_phases(&mut weights, &shared, phase_smoothing / decay);
         }
     }
     weights
@@ -279,6 +301,18 @@ fn fit(
             best.1
         })
         .collect()
+}
+
+fn smooth_phases(weights: &mut [Vec<f32>], shared: &[Vec<usize>], rate: f32) {
+    // Use the same snapshot for both neighbors of a phase.
+    let before = weights.to_vec();
+    for (phase, ids) in shared.iter().enumerate() {
+        for &id in ids {
+            let delta = rate * (before[phase + 1][id] - before[phase][id]);
+            weights[phase][id] += delta;
+            weights[phase + 1][id] -= delta;
+        }
+    }
 }
 
 fn report(name: &str, groups: &[Vec<Sample>], weights: &[Vec<i8>], features: usize) {
@@ -446,7 +480,7 @@ pub(super) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
     report("baseline", &test, &prior, BASE_FEATURES);
     for (name, features) in [("joint", BASE_FEATURES), ("edw10", FEATURES)] {
-        let weights = fit(&train, &validation, &prior, features, seed, false);
+        let weights = fit(&train, &validation, &prior, features, seed, false, 0.0);
         report(name, &test, &weights, features);
         export(&output.join(name), &weights, &maps, features == FEATURES)?;
     }
@@ -461,6 +495,16 @@ pub(super) fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoothing_uses_the_original_neighbors_and_only_shared_patterns() {
+        let mut weights = vec![vec![8.0, 0.0], vec![32.0, 8.0], vec![64.0, 24.0]];
+        smooth_phases(&mut weights, &[vec![1], vec![1]], 0.25);
+        assert_eq!(
+            weights,
+            [vec![8.0, 2.0], vec![32.0, 10.0], vec![64.0, 20.0]]
+        );
+    }
 
     #[test]
     fn ranking_loss_moves_a_reversed_pair_toward_teacher_order() {
